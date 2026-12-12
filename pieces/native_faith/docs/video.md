@@ -112,13 +112,16 @@ It runs on hayate (an NVIDIA H100), with another user's job on the GPU.
 |---|---|---|
 | plain PyTorch code, one x264 | 61-92 ms | 33 min |
 | compiled, one x264 | 12.7 ms (x264's limit) | 6 min 31 s, of which 2 min compiling |
-| compiled, `--encoders 8` | 6.1 ms | 2 min 30 s, the kernels already compiled |
+| compiled, `--encoders 8` | 6.2 ms | 2 min 29 s, most kernels already compiled |
 
 It is encoded with x264 at CRF 17: 411 MB, 1080p60, with the mix in AAC 320 kbps. Each finished video was checked:
 
 - All 21,608 frames are there, 1/60 s apart.
 - The only repeated frames are the black ones at the very end.
 - In the chunked video, each frame around the joins matches its own number in the one-process video (38-40 dB), not a neighbour (20-25 dB).
+- Every frame was checked against the notes: every bar in sight is drawn (the dimmest, a drum bar, at 33 grey), the notes area is never dark, and the keys and the line are all there.
+
+The fast path had the same fault as the plain code: a bar coming in at the top could vanish for a few frames. In the first full render this happened in 371 frames. When two bars on one key both had their tops above the picture, either could win the pixel. Now the lower bar wins, in both paths.
 
 ```bash
 cd pieces/native_faith/scripts && $PY video.py v6 --export

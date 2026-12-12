@@ -276,7 +276,7 @@ if triton is not None:
                         + _pw(tl.maximum(nx * 0.300 + ny * -0.200 + nz * 0.933, 0.0), 60.0) * 0.35
                     nxz = tl.sqrt(nx * nx + nz * nz) + 1e-6
                     nyz = tl.sqrt(ny * ny + nz * nz) + 1e-6
-                    fall = 0.45 + 0.55 * tl.exp(-tl.maximum(yf - yt, 0.0) / 80)
+                    fall = 0.45 + 0.55 * tl.exp(-tl.maximum(yf - yt, -16.0) / 80)   # > -3 inside a bar
                     spec = spec + (_pw(tl.maximum((nx * -0.38 + nz * 0.925) / nxz, 0.0), 140.0) * 0.45
                                    + _pw(tl.maximum((nx * 0.30 + nz * 0.954) / nxz, 0.0), 140.0) * 0.10) * fall \
                         + _pw(tl.maximum((ny * -0.45 + nz * 0.893) / nyz, 0.0), 140.0) * 0.45
@@ -539,10 +539,17 @@ def notes_pass(tt, parts, lanes, rows, xs, envs, envh, line):
         ybot = (kt - (s - tt) * SPEED).float()
         ytop = torch.minimum(ytop, ybot - 10)
         playing = (s <= tt).float()
-        occ = torch.zeros(89, kt, dtype=torch.long, device=rows.device)              # row 88: notes not in sight
-        occ[torch.where(ok, k, 88), ytop.floor().clamp(0, kt - 1).long()] = torch.arange(1, size + 1, device=rows.device)
+        # each bar's top in its key's row (row 88: bars not in sight), as size - i for entry i.  Where two tops fall
+        # on one pixel -- above the picture all are clamped to row 0, so a bar coming in at the top meets the next
+        # note on its key, still out of sight -- the first, the lower bar, wins.  (A plain assignment let either win,
+        # and the bar in sight vanished for a few frames.)
+        occ = torch.zeros(89 * kt, dtype=torch.long, device=rows.device)
+        occ.scatter_reduce_(0, torch.where(ok, k, 88) * kt + ytop.floor().clamp(0, kt - 1).long(),
+                            torch.arange(size, 0, -1, device=rows.device), "amax")
+        occ = occ.view(89, kt)
         pos = torch.where(occ > 0, rr_[None, :], torch.zeros_like(occ))
-        idmap = occ.gather(1, pos.cummax(1).values) - 1                              # (89, KT)
+        top = occ.gather(1, pos.cummax(1).values)
+        idmap = torch.where(top > 0, size - top, -1)                                 # (89, KT): the bar each pixel shades
         c = rgb_c[:, None, None]
         for lane, dx, hw in lanes:
             ids = idmap[lane.clamp(min=0)].T                                    # (KT, W)
@@ -573,7 +580,7 @@ def notes_pass(tt, parts, lanes, rows, xs, envs, envh, line):
             # long soft-box lights to the left, above and to the right: thin streaks along the bevels,
             # brightest near the top of the bar
             nxz, nyz = torch.sqrt(nx * nx + nz * nz) + 1e-6, torch.sqrt(ny * ny + nz * nz) + 1e-6
-            fall = 0.45 + 0.55 * torch.exp(-(rows - yt).clamp(min=0) / 80)
+            fall = 0.45 + 0.55 * torch.exp(-(rows - yt).clamp(min=-16) / 80)    # > -3 inside a bar
             spec = spec + (((nx * -0.38 + nz * 0.925) / nxz).clamp(min=0) ** 140 * 0.45
                            + ((nx * 0.30 + nz * 0.954) / nxz).clamp(min=0) ** 140 * 0.10) * fall \
                 + ((ny * -0.45 + nz * 0.893) / nyz).clamp(min=0) ** 140 * 0.45
@@ -654,10 +661,17 @@ def notes_prep(tt, parts, S: int):
         ytop = (kt - (e - tt) * SPEED).float() + 1.5
         ybot = (kt - (s - tt) * SPEED).float()
         ytop = torch.minimum(ytop, ybot - 10)
-        occ = torch.zeros(89, kt, dtype=torch.long, device=dev)
-        occ[torch.where(ok, k, 88), ytop.floor().clamp(0, kt - 1).long()] = torch.arange(1, size + 1, device=dev)
+        # each bar's top in its key's row (row 88: bars not in sight), as size - i for entry i.  Where two tops fall
+        # on one pixel -- above the picture all are clamped to row 0, so a bar coming in at the top meets the next
+        # note on its key, still out of sight -- the first, the lower bar, wins.  (A plain assignment let either win,
+        # and the bar in sight vanished for a few frames.)
+        occ = torch.zeros(89 * kt, dtype=torch.long, device=dev)
+        occ.scatter_reduce_(0, torch.where(ok, k, 88) * kt + ytop.floor().clamp(0, kt - 1).long(),
+                            torch.arange(size, 0, -1, device=dev), "amax")
+        occ = occ.view(89, kt)
         pos = torch.where(occ > 0, rr_[None, :], torch.zeros_like(occ))
-        maps.append((occ.gather(1, pos.cummax(1).values) - 1).int())
+        top = occ.gather(1, pos.cummax(1).values)
+        maps.append(torch.where(top > 0, size - top, -1).int())
         pad = (0, S - size)
         tops.append(F.pad(ytop, pad)); bots.append(F.pad(ybot, pad))
         plays.append(F.pad((s <= tt).float(), pad)); vels.append(F.pad(vel, pad))
