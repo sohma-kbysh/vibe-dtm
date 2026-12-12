@@ -82,14 +82,48 @@ Now nothing waits except the finished frame, and that frame is copied off the GP
 - Every frame writes a fixed block of 3,072 spark slots, the unused ones stillborn.
 - All half-million slots are moved and drawn every frame; the dead ones have no weight.
 
+## Making it fast
+
+A profile of one frame showed where the time went. There were 5,843 small GPU kernels, each reading and writing a whole frame, and 73 ms of GPU time. The glass shading of the notes took 79 of the 96 ms: 16 layers (8 parts, white and black keys), each a few hundred whole-frame steps. Now:
+
+- **The glass shading is one hand-written Triton kernel** (`_notes_kernel`). Each pixel shades all 16 layers in registers. A tile of 8 × 32 pixels skips a layer that has no bar in it.
+- **The sparks are splatted by a Triton kernel too** (`_splat_kernel`): one thread a spark, with atomic adds.
+- **`torch.compile` fuses the rest**: the fluid step, the strikes, the keys, the light, the bloom and the tone map.
+  - The blur is now written as sums of shifted copies, so that it fuses. As a grouped convolution it was a slow cuDNN call.
+  - The frame's time reaches these functions as a GPU tensor, so a new frame does not mean a new compilation.
+
+A frame now needs 224 kernels and 2.3 ms of GPU time. The first run on a machine spends about two minutes compiling; later runs reuse the compiled kernels and start in 13 s. `--no-compile` runs the plain PyTorch code, and so does a machine without CUDA.
+
+Then x264 was the limit. One x264 process encodes 83-89 frames a second here, however many threads it is given; it used about 6 of hayate's 384 cores. With `--encoders 8`, the video is cut into 5-second chunks, and eight x264 processes of 6 threads each encode them side by side: 342 frames a second in all. The chunks are joined without re-encoding. Each chunk starts with a keyframe. The frames wait in memory for their encoder; the whole render peaked at 3.5 GB.
+
+**What "the same picture" means.** The notes, the glass, the keys and the light match the plain code to 3/255 a pixel; atomic adds sum in any order. The smoke and the sparks do not match frame for frame, because the fluid is chaotic:
+
+- One step of the compiled fluid agrees with the plain one to 2 × 10⁻⁶.
+- In three seconds, a difference that small grows into a different swirl.
+- The plain code does the same to itself: nudged by one part in 10⁷, its velocities are 60% different after 3 s.
+
+The sparks' number, colour and spread stay the same; only the shapes of the swirls differ.
+
 ## Running it
 
-It runs on hayate (an NVIDIA H100). With another user's job on the GPU it took 61-92 ms a frame, so the 6-minute video (21,608 frames) took 33 minutes. It is encoded with x264 at CRF 17: 336 MB, 1080p60, with the mix in AAC 320 kbps.
+It runs on hayate (an NVIDIA H100), with another user's job on the GPU.
+
+| | a frame | the 6-minute video (21,608 frames) |
+|---|---|---|
+| plain PyTorch code, one x264 | 61-92 ms | 33 min |
+| compiled, one x264 | 12.7 ms (x264's limit) | 6 min 31 s, of which 2 min compiling |
+| compiled, `--encoders 8` | 6.1 ms | 2 min 30 s, the kernels already compiled |
+
+It is encoded with x264 at CRF 17: 411 MB, 1080p60, with the mix in AAC 320 kbps. Each finished video was checked:
+
+- All 21,608 frames are there, 1/60 s apart.
+- The only repeated frames are the black ones at the very end.
+- In the chunked video, each frame around the joins matches its own number in the one-process video (38-40 dB), not a neighbour (20-25 dB).
 
 ```bash
 cd pieces/native_faith/scripts && $PY video.py v6 --export
 # on a CUDA machine with torch, numpy and imageio-ffmpeg:
-python fallingnotes_gpu.py video_notes.json Native_Faith_v6_all.mp4 --audio Native_Faith_v6.wav --crf 17
+python fallingnotes_gpu.py video_notes.json Native_Faith_v6_all.mp4 --audio Native_Faith_v6.wav --crf 17 --encoders 8
 python fallingnotes_gpu.py video_notes.json clip.mp4 --audio Native_Faith_v6.wav --start 96 --dur 12   # a preview
 python fallingnotes_gpu.py video_notes.json still.png --still 105                                      # one frame
 ```

@@ -15,6 +15,11 @@ splatting, with the faint coloured smoke under them; then bloom.  The simulation
 time, so a clip starts a few seconds early to warm it up.  Nothing waits for the GPU but the finished
 frame (fixed-size note windows and spark blocks), so it keeps its speed on a GPU shared with others.
 
+On CUDA the glass shading and the sparks' splatting are hand-written Triton kernels and the rest is
+fused by torch.compile: about 220 kernels and 2-3 ms of GPU time a frame, against 5,800 and 70 ms for
+the plain PyTorch code (--no-compile), which draws the same picture.  The smoke and sparks are not the
+same frame for frame: the fluid is chaotic and grows the last bit of rounding into a different swirl.
+
     python fallingnotes_gpu.py NOTES.json OUT.mp4 [--audio WAV] [--start S] [--dur D] [--still T ...]
 
 NOTES.json: {"parts": [{"name", "color": [r, g, b], "layer", "alpha", "sparks",
@@ -25,13 +30,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import queue
+import shutil
 import subprocess
-import sys
+import threading
 import time
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+import torch._inductor.config as inductor_config
 
 W, H, FPS = 1920, 1080, 60
 KT = 842                          # the keyboard's top edge; notes fall above it
@@ -67,20 +76,27 @@ LINE_RGB = torch.tensor([0.95, 0.88, 1.0], device=DEV)[:, None] * 0.55          
 LINE_ROWS = torch.tensor([0.5, 1.0, 1.0, 0.8, 0.4], device=DEV)[None, :, None]  # its profile, KT-3 .. KT+1
 
 
-def gauss_kernel(sigma: float) -> torch.Tensor:
+def gauss_weights(sigma: float) -> list[float]:
     r = max(1, int(3 * sigma))
-    x = torch.arange(-r, r + 1, device=DEV, dtype=torch.float32)
-    k = torch.exp(-x * x / (2 * sigma * sigma))
-    return k / k.sum()
+    k = [math.exp(-x * x / (2 * sigma * sigma)) for x in range(-r, r + 1)]
+    return [v / sum(k) for v in k]
 
 
 def blur(x: torch.Tensor, sigma: float) -> torch.Tensor:
-    """separable gaussian blur of (C, h, w)"""
-    k = gauss_kernel(sigma)
-    c, r = x.shape[0], (len(k) - 1) // 2
-    y = F.conv2d(F.pad(x[None], (r, r, 0, 0), mode="replicate"), k.view(1, 1, 1, -1).repeat(c, 1, 1, 1), groups=c)
-    y = F.conv2d(F.pad(y, (0, 0, r, r), mode="replicate"), k.view(1, 1, -1, 1).repeat(c, 1, 1, 1), groups=c)
-    return y[0]
+    """separable gaussian blur of (C, h, w), edges repeated: written as sums of shifted copies, which
+    torch.compile fuses into one kernel a direction"""
+    k = gauss_weights(sigma)
+    r = (len(k) - 1) // 2
+    h, w = x.shape[-2:]
+    xp = F.pad(x[None], (r, r, 0, 0), mode="replicate")[0]
+    y = k[0] * xp[..., 0:w]
+    for i in range(1, len(k)):
+        y = y + k[i] * xp[..., i:i + w]
+    yp = F.pad(y[None], (0, 0, r, r), mode="replicate")[0]
+    z = k[0] * yp[..., 0:h, :]
+    for i in range(1, len(k)):
+        z = z + k[i] * yp[..., i:i + h, :]
+    return z
 
 
 def sample_px(f: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -105,6 +121,231 @@ def water_caustic(u: torch.Tensor, v: torch.Tensor, time: float, iters: int = 5)
                                  (py / ((torch.cos(iy + tt) + 1e-6) / inten)) ** 2 + 1e-12)
     c = 1.17 - (c / iters) ** 1.4
     return (c.abs() ** 8).clamp(max=1.6)
+
+
+# ------------------------------------------------------------------------------------------------
+# Hand-written GPU kernels (Triton) for the two heaviest passes.  They compute exactly what notes_pass()
+# and Sparks.splat() compute, but each pixel (or spark) does all its work once, in registers: the plain
+# PyTorch code reads and writes a whole frame for every one of its ~5,000 small steps.
+try:
+    import triton
+    import triton.language as tl
+except ImportError:                                   # no Triton: the PyTorch code is used
+    triton = None
+
+if triton is not None:
+    @triton.jit
+    def _pw(x, n):
+        """x ** n for x >= 0"""
+        return tl.where(x > 0, tl.exp2(n * tl.log2(tl.maximum(x, 1e-30))), 0.0)
+
+    @triton.jit
+    def _sgn(x):
+        return tl.where(x > 0, 1.0, tl.where(x < 0, -1.0, 0.0))
+
+    assert (W, H) == (1920, 1080), "_bilinear below assumes a 1920 x 1080 picture"
+
+    @triton.jit
+    def _bilinear(ptr, HS: tl.constexpr, WS: tl.constexpr, x, y, m):
+        """F.grid_sample (bilinear, zero padding, align_corners=False) of a (3, HS, WS) field that covers the
+        whole picture, at pixel coordinates x, y of the picture"""
+        gx = (x + 0.5) / 1920.0 * 2 - 1
+        gy = (y + 0.5) / 1080.0 * 2 - 1
+        ix = ((gx + 1) * WS - 1) / 2
+        iy = ((gy + 1) * HS - 1) / 2
+        x0f = tl.floor(ix)
+        y0f = tl.floor(iy)
+        ax = ix - x0f
+        ay = iy - y0f
+        x0 = x0f.to(tl.int32)
+        y0 = y0f.to(tl.int32)
+        x1 = x0 + 1
+        y1 = y0 + 1
+        vx0 = (x0 >= 0) & (x0 < WS)
+        vx1 = (x1 >= 0) & (x1 < WS)
+        vy0 = (y0 >= 0) & (y0 < HS)
+        vy1 = (y1 >= 0) & (y1 < HS)
+        w00 = (1 - ax) * (1 - ay)
+        w10 = ax * (1 - ay)
+        w01 = (1 - ax) * ay
+        w11 = ax * ay
+        m00, m10, m01, m11 = m & vx0 & vy0, m & vx1 & vy0, m & vx0 & vy1, m & vx1 & vy1
+        o00, o10, o01, o11 = y0 * WS + x0, y0 * WS + x1, y1 * WS + x0, y1 * WS + x1
+        CS: tl.constexpr = HS * WS
+        r = (w00 * tl.load(ptr + o00, mask=m00, other=0.0) + w10 * tl.load(ptr + o10, mask=m10, other=0.0)
+             + w01 * tl.load(ptr + o01, mask=m01, other=0.0) + w11 * tl.load(ptr + o11, mask=m11, other=0.0))
+        g = (w00 * tl.load(ptr + CS + o00, mask=m00, other=0.0) + w10 * tl.load(ptr + CS + o10, mask=m10, other=0.0)
+             + w01 * tl.load(ptr + CS + o01, mask=m01, other=0.0) + w11 * tl.load(ptr + CS + o11, mask=m11, other=0.0))
+        b = (w00 * tl.load(ptr + 2 * CS + o00, mask=m00, other=0.0) + w10 * tl.load(ptr + 2 * CS + o10, mask=m10, other=0.0)
+             + w01 * tl.load(ptr + 2 * CS + o01, mask=m01, other=0.0) + w11 * tl.load(ptr + 2 * CS + o11, mask=m11, other=0.0))
+        return r, g, b
+
+    @triton.jit
+    def _channel(acc, em, on, al, pl, c, base, white, refr, glow, fr, refl, sky, spec, below, edge):
+        body = c * base + white + c * refr * 0.9 + c * (0.9 * glow) + 0.25 * glow
+        col = body * (1 - fr) + (refl * 1.1 + sky * (0.6 * c + 0.4)) * fr + spec + below * (0.5 + 0.5 * c) + c * edge
+        acc = tl.where(on, acc * (1 - al) + col * al, acc)
+        em = tl.where(on, em * (1 - al) + (col * (0.42 + 0.30 * pl) + spec * 0.6) * al, em)
+        return acc, em
+
+    @triton.jit
+    def _notes_kernel(rgb_ptr, emit_ptr, idmap_ptr, ytop_ptr, ybot_ptr, play_ptr, vel_ptr, prgb_ptr, palpha_ptr,
+                      lw_ptr, dxw_ptr, hww_ptr, lb_ptr, dxb_ptr, hwb_ptr, line_ptr, envs_ptr, envh_ptr,
+                      t_speed, ctime,
+                      P: tl.constexpr, S: tl.constexpr, KT: tl.constexpr, W: tl.constexpr,
+                      BY: tl.constexpr, BX: tl.constexpr):
+        y = tl.program_id(1) * BY + tl.arange(0, BY)[:, None]               # a tile of BY rows and BX columns
+        x = tl.program_id(0) * BX + tl.arange(0, BX)[None, :]
+        mx = x < W
+        m = (y < KT) & mx
+        offs = y * W + x
+        yf = y.to(tl.float32)
+        xf = x.to(tl.float32)
+        # the caustic (water_caustic), in the bars' own frame
+        TAU: tl.constexpr = 6.283185307179586
+        px = (xf / 170.0) * TAU
+        py = ((yf - t_speed) / 170.0) * TAU
+        px = px - TAU * tl.floor(px / TAU) - 250.0
+        py = py - TAU * tl.floor(py / TAU) - 250.0
+        ix = px
+        iy = py
+        c = tl.full([BY, BX], 1.0, tl.float32)
+        for n in tl.static_range(5):
+            tt = ctime * (1 - 3.5 / (n + 1))
+            nix = px + tl.cos(tt - ix) + tl.sin(tt + iy)
+            niy = py + tl.sin(tt - iy) + tl.cos(tt + ix)
+            ix = nix
+            iy = niy
+            a1 = px / ((tl.sin(ix + tt) + 1e-6) / 0.005)
+            a2 = py / ((tl.cos(iy + tt) + 1e-6) / 0.005)
+            c = c + 1.0 / tl.sqrt(a1 * a1 + a2 * a2 + 1e-12)
+        c = 1.17 - _pw(c / 5, 1.4)
+        caus = tl.minimum(_pw(tl.abs(c), 8.0), 1.6)
+        # the keyboard's line, near it
+        lnear = tl.exp(-(KT - yf) / 150)
+        lr = tl.load(line_ptr + x, mask=mx, other=0.0) * lnear
+        lg = tl.load(line_ptr + W + x, mask=mx, other=0.0) * lnear
+        lbl = tl.load(line_ptr + 2 * W + x, mask=mx, other=0.0) * lnear
+        ar = tl.zeros([BY, BX], tl.float32)
+        ag = tl.zeros([BY, BX], tl.float32)
+        ab = tl.zeros([BY, BX], tl.float32)
+        er = tl.zeros([BY, BX], tl.float32)
+        eg = tl.zeros([BY, BX], tl.float32)
+        eb = tl.zeros([BY, BX], tl.float32)
+        for p in range(P):
+            cr = tl.load(prgb_ptr + p * 3)
+            cg = tl.load(prgb_ptr + p * 3 + 1)
+            cb = tl.load(prgb_ptr + p * 3 + 2)
+            alpha = tl.load(palpha_ptr + p)
+            for lane in tl.static_range(2):
+                if lane == 0:
+                    key = tl.load(lw_ptr + x, mask=mx, other=-1)
+                    dx = tl.load(dxw_ptr + x, mask=mx, other=0.0)
+                    hw = tl.load(hww_ptr + x, mask=mx, other=1.0)
+                else:
+                    key = tl.load(lb_ptr + x, mask=mx, other=-1)
+                    dx = tl.load(dxb_ptr + x, mask=mx, other=0.0)
+                    hw = tl.load(hwb_ptr + x, mask=mx, other=1.0)
+                idv = tl.load(idmap_ptr + (p * 89 + tl.maximum(key, 0)) * KT + y, mask=m & (key >= 0), other=-1)
+                valid = m & (key >= 0) & (idv >= 0)
+                if tl.max(tl.max(valid.to(tl.int32), 1), 0) > 0:   # some bar of this layer is in the tile
+                    idc = tl.maximum(idv, 0)
+                    # where there is no bar, shade one far above the picture instead, so that nothing overflows
+                    yt = tl.load(ytop_ptr + p * S + idc, mask=valid, other=-100.0)
+                    yb = tl.load(ybot_ptr + p * S + idc, mask=valid, other=-50.0)
+                    pl = tl.load(play_ptr + p * S + idc, mask=valid, other=0.0)
+                    vv = tl.load(vel_ptr + p * S + idc, mask=valid, other=0.0)
+                    cy = (yt + yb) / 2
+                    hh = (yb - yt) / 2
+                    bev = tl.maximum(tl.minimum(tl.minimum(0.62 * hw, 0.9 * hh), 9.0), 2.0)
+                    ry_ = yf - cy
+                    qx = tl.abs(dx) - (hw - bev)
+                    qy = tl.abs(ry_) - (hh - bev)
+                    ox = tl.maximum(qx, 0.0)
+                    oy = tl.maximum(qy, 0.0)
+                    rr = tl.sqrt(ox * ox + oy * oy)
+                    d = rr + tl.minimum(tl.maximum(qx, qy), 0.0) - bev
+                    a = tl.minimum(tl.maximum(0.5 - d, 0.0), 1.0) * valid.to(tl.float32)
+                    sb = tl.minimum(rr / bev, 0.995)
+                    inv = sb / (rr + 1e-6)
+                    nx = _sgn(dx) * ox * inv
+                    ny = _sgn(ry_) * oy * inv
+                    nz = tl.sqrt(1 - sb * sb)
+                    k1 = tl.maximum(nx * -0.268 + ny * -0.351 + nz * 0.897, 0.0)
+                    spec = _pw(k1, 90.0) * 1.2 + _pw(k1, 12.0) * 0.10 \
+                        + _pw(tl.maximum(nx * 0.300 + ny * -0.200 + nz * 0.933, 0.0), 60.0) * 0.35
+                    nxz = tl.sqrt(nx * nx + nz * nz) + 1e-6
+                    nyz = tl.sqrt(ny * ny + nz * nz) + 1e-6
+                    fall = 0.45 + 0.55 * tl.exp(-tl.maximum(yf - yt, 0.0) / 80)
+                    spec = spec + (_pw(tl.maximum((nx * -0.38 + nz * 0.925) / nxz, 0.0), 140.0) * 0.45
+                                   + _pw(tl.maximum((nx * 0.30 + nz * 0.954) / nxz, 0.0), 140.0) * 0.10) * fall \
+                        + _pw(tl.maximum((ny * -0.45 + nz * 0.893) / nyz, 0.0), 140.0) * 0.45
+                    h2 = tl.maximum(ny * 0.447 + nz * 0.894, 0.0)
+                    bw = tl.maximum(ny * 0.8 + nz * 0.6, 0.0) * 0.25 + _pw(h2, 24.0) * 1.1
+                    fr = 0.05 + 0.95 * _pw(1 - nz, 4.0)
+                    rx = 2 * nz * nx
+                    ry = 2 * nz * ny
+                    al = a * alpha * (0.80 + 0.20 * (1 - nz))
+                    on = al > 0
+                    fl_r, fl_g, fl_b = _bilinear(envs_ptr, 270, 480, xf + rx * 90, yf + ry * 90, on)
+                    fh_r, fh_g, fh_b = _bilinear(envh_ptr, 540, 960, xf - nx * 22, yf - ny * 22, on)
+                    sky = 0.10 + 0.22 * tl.maximum(-ry, 0.0)
+                    bright = (0.80 + 0.30 * vv) * (1 + 0.30 * pl)
+                    base = bright * (0.20 + 0.22 * nz + 1.0 * caus)
+                    white = 0.35 * bright * caus * caus
+                    glow = pl * tl.exp(-tl.maximum(yb - yf, 0.0) / 70)
+                    edge = tl.exp(-tl.abs(d + 0.8) / 0.9) * 0.35
+                    ar, er = _channel(ar, er, on, al, pl, cr, base, white, fh_r, glow, fr, fl_r, sky, spec, lr * bw, edge)
+                    ag, eg = _channel(ag, eg, on, al, pl, cg, base, white, fh_g, glow, fr, fl_g, sky, spec, lg * bw, edge)
+                    ab, eb = _channel(ab, eb, on, al, pl, cb, base, white, fh_b, glow, fr, fl_b, sky, spec, lbl * bw, edge)
+        tl.store(rgb_ptr + offs, ar, mask=m)
+        tl.store(rgb_ptr + KT * W + offs, ag, mask=m)
+        tl.store(rgb_ptr + 2 * KT * W + offs, ab, mask=m)
+        tl.store(emit_ptr + offs, er, mask=m)
+        tl.store(emit_ptr + KT * W + offs, eg, mask=m)
+        tl.store(emit_ptr + 2 * KT * W + offs, eb, mask=m)
+
+    @triton.jit
+    def _splat_kernel(img_ptr, pos_ptr, vel_ptr, born_ptr, life_ptr, bright_ptr, phase_ptr, col_ptr, t, dt, N,
+                      H: tl.constexpr, W: tl.constexpr, SUB: tl.constexpr, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = i < N
+        born = tl.load(born_ptr + i, mask=m, other=-1e9)
+        life = tl.load(life_ptr + i, mask=m, other=1.0)
+        age = t - born
+        alive = m & (age < life)
+        f = tl.minimum(tl.maximum(age / life, 0.0), 1.0)
+        ph = tl.load(phase_ptr + i, mask=alive, other=0.0)
+        tw = 0.55 + 0.45 * tl.sin(ph + age * (14 + 10 * tl.sin(ph * 3)))
+        b = tl.load(bright_ptr + i, mask=alive, other=0.0) * _pw(1 - f, 1.4) \
+            * tl.minimum(tl.maximum(age / 0.04, 0.0), 1.0) * tw
+        kr = (tl.load(col_ptr + 3 * i, mask=alive, other=0.0) * (0.55 + 0.45 * f) + (1 - f) * 0.55) * b / SUB
+        kg = (tl.load(col_ptr + 3 * i + 1, mask=alive, other=0.0) * (0.55 + 0.45 * f) + (1 - f) * 0.55) * b / SUB
+        kb = (tl.load(col_ptr + 3 * i + 2, mask=alive, other=0.0) * (0.55 + 0.45 * f) + (1 - f) * 0.55) * b / SUB
+        px = tl.load(pos_ptr + 2 * i, mask=alive, other=0.0)
+        py = tl.load(pos_ptr + 2 * i + 1, mask=alive, other=0.0)
+        vx = tl.load(vel_ptr + 2 * i, mask=alive, other=0.0)
+        vy = tl.load(vel_ptr + 2 * i + 1, mask=alive, other=0.0)
+        for k in tl.static_range(SUB):
+            qx = px - vx * dt * (k / SUB)
+            qy = py - vy * dt * (k / SUB)
+            x0 = tl.floor(qx)
+            y0 = tl.floor(qy)
+            fx = qx - x0
+            fy = qy - y0
+            for corner in tl.static_range(4):
+                cx = corner % 2
+                cy = corner // 2
+                wx = cx * fx + (1 - cx) * (1 - fx)
+                wy = cy * fy + (1 - cy) * (1 - fy)
+                wgt = wx * wy
+                xs = x0 + cx
+                ys = y0 + cy
+                ins = alive & (xs >= 0) & (xs < W) & (ys >= 0) & (ys < H)
+                at = ys.to(tl.int32) * W + xs.to(tl.int32)
+                tl.atomic_add(img_ptr + at, kr * wgt, mask=ins)
+                tl.atomic_add(img_ptr + H * W + at, kg * wgt, mask=ins)
+                tl.atomic_add(img_ptr + 2 * H * W + at, kb * wgt, mask=ins)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -245,6 +486,12 @@ class Sparks:
 
     def splat(self, img: torch.Tensor, t, dt, sub: int = 5):
         """add the live sparks to img (3, H, W), each smeared over its path in this frame"""
+        if FAST:
+            block = 256
+            _splat_kernel[(triton.cdiv(self.cap, block),)](img, self.pos, self.vel, self.born, self.life, self.bright,
+                                                           self.phase, self.col, float(np.float32(t)), float(np.float32(dt)),
+                                                           self.cap, H=H, W=W, SUB=sub, BLOCK=block)
+            return
         age = t - self.born
         f = (age / self.life).clamp(0, 1)
         twinkle = 0.55 + 0.45 * torch.sin(self.phase + age * (14 + 10 * torch.sin(self.phase * 3)))
@@ -264,11 +511,181 @@ class Sparks:
 
 
 # ------------------------------------------------------------------------------------------------
+def notes_pass(tt, parts, lanes, rows, xs, envs, envh, line):
+    """(rgb, emission) of the notes area, (KT, W), at time tt (a 0-d float64 tensor).  Each bar is a slab of
+    tinted glass with rounded edges: key lights make highlights along its bevels, the glowing line below
+    lights its lower edges, it reflects what is around it (the sparks, the line, the keys, the other bars:
+    envs) by Fresnel, shows what is behind it bent by its edges (envh), and a pool-like caustic light moves
+    inside it.  parts: (start, end, key, velocity, rgb, alpha, window, window size, notes) per part, back to
+    front.  Written as one function of tensors so that torch.compile can fuse it: the shading of all the
+    parts and lanes becomes a few GPU kernels instead of thousands."""
+    kt, w = rows.shape[0], xs.shape[0]
+    X, Y = xs[None, :].expand(kt, w), rows.expand(kt, w)
+    t32 = tt.float()
+    caustic = water_caustic(X / 170, (Y - t32 * SPEED) / 170, 23 + 0.5 * t32)
+    up = (kt - rows).clamp(min=0)
+    line_near = line[:, None, :] * torch.exp(-up / 150)[None]                    # (3, KT, W)
+    rgb = torch.zeros(3, kt, w, device=rows.device)
+    emit = torch.zeros(3, kt, w, device=rows.device)
+    rr_ = torch.arange(kt, device=rows.device)
+    for s_all, e_all, k_all, v_all, rgb_c, alpha, q, size, n in parts:
+        i = torch.searchsorted(s_all, tt + q)
+        idx = i[0] + torch.arange(size, device=rows.device)
+        ok = idx < i[1]
+        idx = idx.clamp(max=n - 1)
+        s, e, k, vel = s_all[idx], e_all[idx], k_all[idx], v_all[idx]
+        ok = ok & (e > tt)
+        ytop = (kt - (e - tt) * SPEED).float() + 1.5
+        ybot = (kt - (s - tt) * SPEED).float()
+        ytop = torch.minimum(ytop, ybot - 10)
+        playing = (s <= tt).float()
+        occ = torch.zeros(89, kt, dtype=torch.long, device=rows.device)              # row 88: notes not in sight
+        occ[torch.where(ok, k, 88), ytop.floor().clamp(0, kt - 1).long()] = torch.arange(1, size + 1, device=rows.device)
+        pos = torch.where(occ > 0, rr_[None, :], torch.zeros_like(occ))
+        idmap = occ.gather(1, pos.cummax(1).values) - 1                              # (89, KT)
+        c = rgb_c[:, None, None]
+        for lane, dx, hw in lanes:
+            ids = idmap[lane.clamp(min=0)].T                                    # (KT, W)
+            valid = (ids >= 0) & (lane >= 0)[None, :]
+            ids = ids.clamp(min=0)
+            # where there is no bar, shade one far above the picture instead, so that nothing overflows
+            yt = torch.where(valid, ytop[ids], torch.full_like(rows.expand(kt, w), -100.0))
+            yb = torch.where(valid, ybot[ids], torch.full_like(rows.expand(kt, w), -50.0))
+            cy, hh = (yt + yb) / 2, (yb - yt) / 2
+            hwp = hw[None, :]
+            bev = torch.minimum(torch.minimum(0.62 * hwp, 0.9 * hh), torch.full_like(hh, 9.0)).clamp(min=2.0)
+            ry_ = rows - cy
+            qx = dx.abs()[None, :] - (hwp - bev)
+            qy = ry_.abs() - (hh - bev)
+            ox, oy = qx.clamp(min=0), qy.clamp(min=0)
+            rr = torch.sqrt(ox * ox + oy * oy)
+            d = rr + torch.maximum(qx, qy).clamp(max=0) - bev               # the outline, corners of radius bev
+            a = (0.5 - d).clamp(0, 1) * valid
+            # the normal of a quarter-round bevel
+            sb = (rr / bev).clamp(max=0.995)
+            inv = sb / (rr + 1e-6)
+            nx, ny = torch.sign(dx)[None, :] * ox * inv, torch.sign(ry_) * oy * inv
+            nz = torch.sqrt(1 - sb * sb)
+            pl, vv = playing[ids], vel[ids]
+            # a key light from the upper left, and a fainter one from the upper right
+            k1 = (nx * -0.268 + ny * -0.351 + nz * 0.897).clamp(min=0)
+            spec = k1 ** 90 * 1.2 + k1 ** 12 * 0.10 + (nx * 0.300 + ny * -0.200 + nz * 0.933).clamp(min=0) ** 60 * 0.35
+            # long soft-box lights to the left, above and to the right: thin streaks along the bevels,
+            # brightest near the top of the bar
+            nxz, nyz = torch.sqrt(nx * nx + nz * nz) + 1e-6, torch.sqrt(ny * ny + nz * nz) + 1e-6
+            fall = 0.45 + 0.55 * torch.exp(-(rows - yt).clamp(min=0) / 80)
+            spec = spec + (((nx * -0.38 + nz * 0.925) / nxz).clamp(min=0) ** 140 * 0.45
+                           + ((nx * 0.30 + nz * 0.954) / nxz).clamp(min=0) ** 140 * 0.10) * fall \
+                + ((ny * -0.45 + nz * 0.893) / nyz).clamp(min=0) ** 140 * 0.45
+            # the line along the keyboard lights the lower and side bevels of the bars near it
+            h2 = (ny * 0.447 + nz * 0.894).clamp(min=0)
+            below = line_near * ((ny * 0.8 + nz * 0.6).clamp(min=0) * 0.25 + h2 ** 24 * 1.1)[None]
+            # Fresnel: the edges mirror their surroundings, the middle shows the glass and what is behind it
+            fr = 0.05 + 0.95 * (1 - nz) ** 4
+            rx, ry = 2 * nz * nx, 2 * nz * ny
+            refl = sample_px(envs, X + rx * 90, Y + ry * 90)
+            refr = sample_px(envh, X - nx * 22, Y - ny * 22)
+            sky = 0.10 + 0.22 * (-ry).clamp(min=0)
+            bright = (0.80 + 0.30 * vv) * (1 + 0.30 * pl)
+            body = c * (bright * (0.20 + 0.22 * nz + 1.0 * caustic))[None] + (0.35 * bright * caustic ** 2)[None]
+            body = body + c * refr * 0.9
+            glow = pl * torch.exp(-(yb - rows).clamp(min=0) / 70)              # lit from the key it is played on
+            body = body + c * (0.9 * glow)[None] + (0.25 * glow)[None]
+            col = body * (1 - fr)[None] + (refl * 1.1 + sky[None] * (0.6 * c + 0.4)) * fr[None] \
+                + spec[None] + below * (0.5 + 0.5 * c) + c * (torch.exp(-(d + 0.8).abs() / 0.9) * 0.35)[None]
+            al = (a * alpha * (0.80 + 0.20 * (1 - nz)))[None]
+            on = al > 0                                       # composite only where there is a bar
+            rgb = torch.where(on, rgb * (1 - al) + col * al, rgb)
+            emit = torch.where(on, emit * (1 - al) + (col * (0.42 + 0.30 * pl[None]) + spec[None] * 0.6) * al, emit)
+    return rgb, emit
+
+
+def light_pass(light, smoke, line, prev, kb, kemit):
+    """the sparks (as splatted), the smoke and the line along the keys; and what the glass mirrors and shows
+    through: the light, the keys, and the bars as they were a frame ago, at half and a quarter resolution"""
+    light = blur(light, 0.6) * 1.6
+    light = light + F.interpolate(smoke[None], size=(H, W), mode="bilinear", align_corners=False)[0].clamp(max=1.5) * 0.16
+    light[:, KT - 3:KT + 2] += line[:, None, :] * LINE_ROWS
+    src = light.clone()
+    src[:, :KT] += prev
+    src[:, KT:] += kb * 0.25 + kemit
+    e2 = F.avg_pool2d(src[None], 2)[0]
+    envh = blur(e2, 1.5)
+    envs = blur(F.avg_pool2d(e2[None], 2)[0], 4.0)
+    return light, envs, envh
+
+
+def compose(light, kb, kemit, nrgb, nemit, gain, gloss):
+    """the picture: the notes and the keys, the light twice, the glossy keys mirroring what is just above them,
+    bloom at three widths, a soft shoulder instead of clipping, and the fade (gain); uint8 (H, W, 3)"""
+    img = torch.cat([nrgb, kb], 1) + 2 * light
+    rb = gloss.shape[0]
+    yk = torch.arange(rb, device=img.device)
+    mirror = blur(img[:, (KT - 4 - yk * 1.3).long()], 1.2)
+    img[:, KT:KT + rb] += mirror * gloss[None]
+    emit = light + torch.cat([nemit, kemit], 1)
+    e2 = F.avg_pool2d(emit[None], 2)[0]
+    b1 = blur(e2, 3.0)
+    e4 = F.avg_pool2d(e2[None], 2)[0]
+    b2 = blur(e4, 4.0)
+    e8 = F.avg_pool2d(e4[None], 2)[0]
+    b3 = blur(e8, 6.0)
+    up = lambda b: F.interpolate(b[None], size=(H, W), mode="bilinear", align_corners=False)[0]
+    img = img + (0.55 * up(b1) + 0.45 * up(b2) + 0.40 * up(b3))
+    k = 0.82
+    img = torch.where(img < k, img, k + (1 - k) * torch.tanh((img - k) / (1 - k)))
+    return (img.clamp(0, 1) * gain * 255 + 0.5).to(torch.uint8).permute(1, 2, 0).contiguous()
+
+
+def notes_prep(tt, parts, S: int):
+    """for the notes kernel: per part, the bars in sight (top, bottom, playing, velocity; padded to S) and, per key
+    and row, which of them is the lowest bar starting at or above that row (-1: none)"""
+    kt = KT
+    dev = tt.device
+    rr_ = torch.arange(kt, device=dev)
+    maps, tops, bots, plays, vels = [], [], [], [], []
+    for s_all, e_all, k_all, v_all, rgb_c, alpha, q, size, n in parts:
+        i = torch.searchsorted(s_all, tt + q)
+        idx = i[0] + torch.arange(size, device=dev)
+        ok = idx < i[1]
+        idx = idx.clamp(max=n - 1)
+        s, e, k, vel = s_all[idx], e_all[idx], k_all[idx], v_all[idx]
+        ok = ok & (e > tt)
+        ytop = (kt - (e - tt) * SPEED).float() + 1.5
+        ybot = (kt - (s - tt) * SPEED).float()
+        ytop = torch.minimum(ytop, ybot - 10)
+        occ = torch.zeros(89, kt, dtype=torch.long, device=dev)
+        occ[torch.where(ok, k, 88), ytop.floor().clamp(0, kt - 1).long()] = torch.arange(1, size + 1, device=dev)
+        pos = torch.where(occ > 0, rr_[None, :], torch.zeros_like(occ))
+        maps.append((occ.gather(1, pos.cummax(1).values) - 1).int())
+        pad = (0, S - size)
+        tops.append(F.pad(ytop, pad)); bots.append(F.pad(ybot, pad))
+        plays.append(F.pad((s <= tt).float(), pad)); vels.append(F.pad(vel, pad))
+    return torch.stack(maps), torch.stack(tops), torch.stack(bots), torch.stack(plays), torch.stack(vels)
+
+
+NOTES_PASS = notes_pass          # use_compile() swaps in the compiled version
+NOTES_PREP = notes_prep
+LIGHT_PASS = light_pass
+COMPOSE = compose
+FAST = False                     # use_compile() turns on the Triton kernels
+
+
+# ------------------------------------------------------------------------------------------------
 class Scene:
     def __init__(self, spec):
         self.parts = sorted([p for p in spec["parts"] if p["notes"]], key=lambda p: p["layer"])   # back to front
         self.fade = spec.get("fade")
         self.T = torch.arange(int((spec["length"] + 30) * FPS), device=DEV, dtype=torch.float64) / FPS
+        gain = []
+        for f in range(len(self.T)):
+            t, g = f / FPS, 1.0
+            if t < 0.5:
+                g = t / 0.5
+            if self.fade and t > self.fade[0]:
+                g = max(0.0, 1 - (t - self.fade[0]) / (self.fade[1] - self.fade[0])) ** 1.5
+            gain.append(g)
+        self.gain = torch.tensor(gain, device=DEV, dtype=torch.float32)
         self.ar = torch.arange(1024, device=DEV)
         for p in self.parts:
             a = np.array(p["notes"], dtype=np.float64).reshape(-1, 4)
@@ -286,6 +703,11 @@ class Scene:
             for name, lo, hi in (("vis", -(md + 0.01), KT / SPEED + 0.05), ("hit", -1.0, 0.0)):
                 size = int((np.searchsorted(st, st + (hi - lo)) - np.arange(len(st))).max()) + 2
                 p["win"][name] = (torch.tensor([lo, hi], device=DEV, dtype=torch.float64), size)
+            p["pack"] = (p["s"], p["e"], p["k"], p["v"], p["rgb"], torch.tensor(float(p["alpha"]), device=DEV),
+                         p["win"]["vis"][0], p["win"]["vis"][1], p["n"])
+        self.S = max(p["win"]["vis"][1] for p in self.parts)
+        self.prgb = torch.stack([p["rgb"] for p in self.parts]).contiguous()
+        self.palpha = torch.tensor([float(p["alpha"]) for p in self.parts], device=DEV)
         self.fluid = Fluid()
         self.sparks = Sparks()
         self.statics()
@@ -319,6 +741,8 @@ class Scene:
             a, b = int(round(x0)), int(round(x1))
             (lb if black else lw)[a:b] = p - LO
         self.lanes = [(lw, xs - CX[lw], HALF_W[lw]), (lb, xs - CX[lb.clamp(min=0)], HALF_W[lb.clamp(min=0)])]
+        self.lane_args = [x.contiguous() for x in (lw.int(), xs - CX[lw], HALF_W[lw],
+                                                   lb.int(), xs - CX[lb.clamp(min=0)], HALF_W[lb.clamp(min=0)])]
         self.rows = torch.arange(KT, device=DEV, dtype=torch.float32)[:, None]
         self.xs = xs
         self.prev = torch.zeros(3, KT, W, device=DEV)
@@ -328,100 +752,37 @@ class Scene:
         self.glow88 = torch.exp(-((xs[None, :] - CX[:, None]) / 40) ** 2)            # (88, W): the line's light per key
 
     # --------------------------------------------------------------------------------------------
-    def window(self, p, f, name):
+    def window(self, p, tt, name):
         """a fixed number of note indices from the first that starts at or after t + lo, and which of them are
         really in the window: no waiting for the GPU"""
         q, size = p["win"][name]
-        i = torch.searchsorted(p["s"], self.T[f] + q)
+        i = torch.searchsorted(p["s"], tt + q)
         idx = i[0] + self.ar[:size]
         return idx.clamp(max=p["n"] - 1), idx < i[1]
 
     def notes(self, t, f, envs, envh, line):
-        """(rgb, emission) of the notes area, (KT, W).  Each bar is a slab of tinted glass with rounded edges:
-        key lights make highlights along its bevels, the glowing line below lights its lower edges, it
-        reflects what is around it (the sparks, the line, the keys, the other bars: envs) by Fresnel, shows what
-        is behind it bent by its edges (envh), and a pool-like caustic light moves inside it."""
-        rgb = torch.zeros(3, KT, W, device=DEV)
-        emit = torch.zeros(3, KT, W, device=DEV)
-        X, Y = self.xs[None, :].expand(KT, W), self.rows.expand(KT, W)
-        caustic = water_caustic(X / 170, (Y - t * SPEED) / 170, 23 + 0.5 * t)
-        up = (KT - self.rows).clamp(min=0)
-        line_near = line[:, None, :] * torch.exp(-up / 150)[None]                    # (3, KT, W)
-        for p in self.parts:
-            idx, ok = self.window(p, f, "vis")
-            s, e, k, vel = p["s"][idx], p["e"][idx], p["k"][idx], p["v"][idx]
-            ok = ok & (e > t)
-            ytop = (KT - (e - t) * SPEED).float() + 1.5
-            ybot = (KT - (s - t) * SPEED).float()
-            ytop = torch.minimum(ytop, ybot - 10)
-            playing = (s <= t).float()
-            n = len(idx)
-            occ = torch.zeros(89, KT, dtype=torch.long, device=DEV)                 # row 88: notes not in sight
-            occ[torch.where(ok, k, 88), ytop.floor().clamp(0, KT - 1).long()] = torch.arange(1, n + 1, device=DEV)
-            pos = torch.where(occ > 0, torch.arange(KT, device=DEV)[None, :], torch.zeros_like(occ))
-            last = pos.cummax(1).values
-            idmap = occ.gather(1, last) - 1                                   # (89, KT)
-            c = p["rgb"][:, None, None]
-            for lane, dx, hw in self.lanes:
-                ok_lane = lane >= 0
-                ids = idmap[lane.clamp(min=0)].T                               # (KT, W)
-                valid = (ids >= 0) & ok_lane[None, :]
-                ids = ids.clamp(min=0)
-                yt, yb = ytop[ids], ybot[ids]
-                cy, hh = (yt + yb) / 2, (yb - yt) / 2
-                hwp = hw[None, :]
-                bev = torch.minimum(torch.minimum(0.62 * hwp, 0.9 * hh), torch.full_like(hh, 9.0)).clamp(min=2.0)
-                ry_ = self.rows - cy
-                qx = dx.abs()[None, :] - (hwp - bev)
-                qy = ry_.abs() - (hh - bev)
-                ox, oy = qx.clamp(min=0), qy.clamp(min=0)
-                rr = torch.sqrt(ox * ox + oy * oy)
-                d = rr + torch.maximum(qx, qy).clamp(max=0) - bev               # the outline, corners of radius bev
-                a = (0.5 - d).clamp(0, 1) * valid
-                # the normal of a quarter-round bevel
-                sb = (rr / bev).clamp(max=0.995)
-                inv = sb / (rr + 1e-6)
-                nx, ny = torch.sign(dx)[None, :] * ox * inv, torch.sign(ry_) * oy * inv
-                nz = torch.sqrt(1 - sb * sb)
-                pl, vv = playing[ids], vel[ids]
-                # a key light from the upper left, and a fainter one from the upper right
-                k1 = (nx * -0.268 + ny * -0.351 + nz * 0.897).clamp(min=0)
-                spec = k1 ** 90 * 1.2 + k1 ** 12 * 0.10 + (nx * 0.300 + ny * -0.200 + nz * 0.933).clamp(min=0) ** 60 * 0.35
-                # long soft-box lights to the left, above and to the right: thin streaks along the bevels,
-                # brightest near the top of the bar
-                nxz, nyz = torch.sqrt(nx * nx + nz * nz) + 1e-6, torch.sqrt(ny * ny + nz * nz) + 1e-6
-                fall = 0.45 + 0.55 * torch.exp(-(self.rows - yt) / 80)
-                spec = spec + (((nx * -0.38 + nz * 0.925) / nxz).clamp(min=0) ** 140 * 0.45
-                               + ((nx * 0.30 + nz * 0.954) / nxz).clamp(min=0) ** 140 * 0.10) * fall \
-                    + ((ny * -0.45 + nz * 0.893) / nyz).clamp(min=0) ** 140 * 0.45
-                # the line along the keyboard lights the lower and side bevels of the bars near it
-                h2 = (ny * 0.447 + nz * 0.894).clamp(min=0)
-                below = line_near * ((ny * 0.8 + nz * 0.6).clamp(min=0) * 0.25 + h2 ** 24 * 1.1)[None]
-                # Fresnel: the edges mirror their surroundings, the middle shows the glass and what is behind it
-                fr = 0.05 + 0.95 * (1 - nz) ** 4
-                rx, ry = 2 * nz * nx, 2 * nz * ny
-                refl = sample_px(envs, X + rx * 90, Y + ry * 90)
-                refr = sample_px(envh, X - nx * 22, Y - ny * 22)
-                sky = 0.10 + 0.22 * (-ry).clamp(min=0)
-                bright = (0.80 + 0.30 * vv) * (1 + 0.30 * pl)
-                body = c * (bright * (0.20 + 0.22 * nz + 1.0 * caustic))[None] + (0.35 * bright * caustic ** 2)[None]
-                body = body + c * refr * 0.9
-                glow = pl * torch.exp(-(yb - self.rows).clamp(min=0) / 70)        # lit from the key it is played on
-                body = body + c * (0.9 * glow)[None] + (0.25 * glow)[None]
-                col = body * (1 - fr)[None] + (refl * 1.1 + sky[None] * (0.6 * c + 0.4)) * fr[None] \
-                    + spec[None] + below * (0.5 + 0.5 * c) + c * (torch.exp(-(d + 0.8).abs() / 0.9) * 0.35)[None]
-                al = a * p["alpha"] * (0.80 + 0.20 * (1 - nz))
-                rgb = rgb * (1 - al[None]) + col * al[None]
-                emit = emit * (1 - al[None]) + (col * (0.42 + 0.30 * pl[None]) + spec[None] * 0.6) * al[None]
+        packs = [p["pack"] for p in self.parts]
+        if not FAST:
+            return NOTES_PASS(self.T[f], packs, self.lanes, self.rows, self.xs, envs, envh, line)
+        idmap, ytop, ybot, play, vel = NOTES_PREP(self.T[f], packs, self.S)
+        rgb = torch.empty(3, KT, W, device=DEV)
+        emit = torch.empty(3, KT, W, device=DEV)
+        t32 = np.float32(f / FPS)                          # what self.T[f].float() holds, known here without asking the GPU
+        by, bx = 8, 32
+        _notes_kernel[(triton.cdiv(W, bx), triton.cdiv(KT, by))](
+            rgb, emit, idmap.contiguous(), ytop.contiguous(), ybot.contiguous(), play.contiguous(), vel.contiguous(),
+            self.prgb, self.palpha, *self.lane_args, line.contiguous(), envs.contiguous(), envh.contiguous(),
+            float(t32 * np.float32(SPEED)), float(np.float32(23) + np.float32(0.5) * t32),
+            P=len(self.parts), S=self.S, KT=KT, W=W, BY=by, BX=bx)
         return rgb, emit
 
-    def keys(self, t, f):
+    def keys(self, tt):
         """the keyboard (3, WH, W), its emission, and the line's light per x (3, W)"""
         kcol = torch.zeros(88, 3, device=DEV)
         ka = torch.zeros(88, device=DEV)
         for p in reversed(self.parts):                                       # front first
-            idx, ok = self.window(p, f, "vis")
-            on = ok & (p["e"][idx] > t) & (p["s"][idx] <= t)
+            idx, ok = self.window(p, tt, "vis")
+            on = ok & (p["e"][idx] > tt) & (p["s"][idx] <= tt)
             amp = (0.72 + 0.28 * p["v"][idx]) * (0.75 if p["layer"] <= 1 else 1.0) * on
             pk = torch.zeros(89, device=DEV).scatter_reduce(0, torch.where(on, p["k"][idx], 88), amp, "amax")[:88]
             take = (ka == 0) & (pk > 0)
@@ -437,16 +798,16 @@ class Scene:
         line = LINE_RGB + 1.3 * (kcol.T @ g) + 0.6 * g.sum(0)[None]
         return kb, emit, line
 
-    def strikes(self, t, f, dt):
+    def strikes(self, tt, dt):
         """the sparks and jets for this frame: strikes (notes starting) and notes still held"""
         xs, hws, ns, cols, brs, jets = [], [], [], [], [], []
         for p in self.parts:
-            idx, ok = self.window(p, f, "hit")
+            idx, ok = self.window(p, tt, "hit")
             s, e = p["s"][idx], p["e"][idx]
-            age = (t - s).float()
+            age = (tt - s).float()
             new = age < dt
             stream = age < 0.25
-            held = (~stream) & (e > t)
+            held = (~stream) & (e > tt)
             k, vel = p["k"][idx], p["v"][idx]
             amt = p["sparks"]
             total = amt * (110 + 480 * vel ** 2)
@@ -462,59 +823,104 @@ class Scene:
 
     # --------------------------------------------------------------------------------------------
     def advance(self, f, dt):
-        t = f / FPS
-        em, jets = self.strikes(t, f, dt)
-        self.fluid.step(jets, dt, t)
+        t, tt = f / FPS, self.T[f]
+        em, jets = self.strikes(tt, dt)
+        self.fluid.step(jets, dt, tt)
         self.sparks.emit(*em, t, dt)
-        self.sparks.update(self.fluid, t, dt)
+        self.sparks.update(self.fluid, tt, dt)
 
     def frame(self, f, dt) -> torch.Tensor:
         t = f / FPS
-        kb, kemit, line = self.keys(t, f)
+        kb, kemit, line = self.keys(self.T[f])
         light = torch.zeros(3, H, W, device=DEV)
         self.sparks.splat(light, t, dt)
-        light = blur(light, 0.6) * 1.6
-        smoke = F.interpolate(self.fluid.smoke[None], size=(H, W), mode="bilinear", align_corners=False)[0]
-        light += smoke.clamp(max=1.5) * 0.16
-        light[:, KT - 3:KT + 2] += line[:, None, :] * LINE_ROWS
-        # what the glass mirrors and shows through: the light, the keys, and the bars as they were a frame ago
-        src = light.clone()
-        src[:, :KT] += self.prev
-        src[:, KT:] += kb * 0.25 + kemit
-        e2 = F.avg_pool2d(src[None], 2)[0]
-        envh = blur(e2, 1.5)
-        envs = blur(F.avg_pool2d(e2[None], 2)[0], 4.0)
+        light, envs, envh = LIGHT_PASS(light, self.fluid.smoke, line, self.prev, kb, kemit)
         nrgb, nemit = self.notes(t, f, envs, envh, line)
         self.prev = nemit
-        img = torch.zeros(3, H, W, device=DEV)
-        img[:, :KT] = nrgb
-        img[:, KT:] = kb
-        img += 2 * light                                    # the sparks, the smoke, the line
-        # the keys are glossy: the bars and sparks just above them show in their tops, fading fast
-        yk = torch.arange(self.rb, device=DEV)
-        mirror = blur(img[:, (KT - 4 - yk * 1.3).long()], 1.2)
-        img[:, KT:KT + self.rb] += mirror * self.gloss[None]
-        emit = light.clone()
-        emit[:, :KT] += nemit
-        emit[:, KT:] += kemit
-        # bloom: three widths
-        e2 = F.avg_pool2d(emit[None], 2)[0]
-        b1 = blur(e2, 3.0)
-        e4 = F.avg_pool2d(e2[None], 2)[0]
-        b2 = blur(e4, 4.0)
-        e8 = F.avg_pool2d(e4[None], 2)[0]
-        b3 = blur(e8, 6.0)
-        up = lambda b: F.interpolate(b[None], size=(H, W), mode="bilinear", align_corners=False)[0]
-        img += 0.55 * up(b1) + 0.45 * up(b2) + 0.40 * up(b3)
-        # a soft shoulder instead of clipping, then the fades
-        k = 0.82
-        img = torch.where(img < k, img, k + (1 - k) * torch.tanh((img - k) / (1 - k)))
-        g = 1.0
-        if t < 0.5:
-            g = t / 0.5
-        if self.fade and t > self.fade[0]:
-            g = max(0.0, 1 - (t - self.fade[0]) / (self.fade[1] - self.fade[0])) ** 1.5
-        return (img.clamp(0, 1) * g * 255 + 0.5).to(torch.uint8).permute(1, 2, 0).contiguous()
+        return COMPOSE(light, kb, kemit, nrgb, nemit, self.gain[f], self.gloss)
+
+
+class Encoder:
+    """frames (H, W, 3 uint8) into an mp4 with x264.  With n = 1, one x264 process takes them as they come.  With
+    n > 1 the video is cut into chunks of `chunk` frames, up to n x264 processes encode chunks side by side, and the
+    chunks are joined without re-encoding: one x264 process cannot use more than a few dozen cores.  A chunk's
+    frames wait in memory for its encoder, so this holds up to n * chunk frames (6.2 MB each)."""
+
+    def __init__(self, out, n=1, chunk=300, crf=16, threads=48, audio=None, start=0.0, dur=None):
+        self.out, self.n, self.chunk, self.audio, self.start, self.dur = out, n, chunk, audio, start, dur
+        self.x264 = ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+        self.raw = [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+                    "-r", str(FPS), "-i", "-"]
+        if n == 1:
+            cmd = list(self.raw)
+            if audio:
+                cmd += ["-ss", f"{start:.4f}", "-t", f"{dur:.4f}", "-i", audio, "-c:a", "aac", "-b:a", "320k",
+                        "-map", "0:v", "-map", "1:a"]
+            cmd += self.x264 + ["-threads", str(threads), "-movflags", "+faststart", out]
+            self.ff = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+            return
+        self.threads = max(2, threads // n)
+        self.dir = out + ".chunks"
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir)
+        self.slots = threading.Semaphore(n)
+        self.workers, self.parts, self.errors = [], [], []
+        self.q, self.filled = None, 0
+
+    def _encode(self, q, path):
+        try:
+            ff = subprocess.Popen(self.raw + self.x264 + ["-threads", str(self.threads), path], stdin=subprocess.PIPE)
+            while (b := q.get()) is not None:
+                ff.stdin.write(b)
+            ff.stdin.close()
+            if ff.wait() != 0:
+                self.errors.append(f"x264 failed on {path}")
+        except Exception as e:                                  # noqa: BLE001 -- reported by close()
+            self.errors.append(f"{path}: {e!r}")
+        finally:
+            self.slots.release()
+
+    def write(self, frame: bytes):
+        if self.n == 1:
+            self.ff.stdin.write(frame)
+            return
+        if self.q is None or self.filled == self.chunk:
+            self._finish_chunk()
+            self.slots.acquire()                                # wait for a free encoder
+            self.q, self.filled = queue.Queue(), 0
+            path = os.path.join(self.dir, f"{len(self.parts):05d}.mp4")
+            self.parts.append(path)
+            th = threading.Thread(target=self._encode, args=(self.q, path), daemon=True)
+            th.start()
+            self.workers.append(th)
+        self.q.put(frame)
+        self.filled += 1
+
+    def _finish_chunk(self):
+        if self.q is not None:
+            self.q.put(None)
+            self.q = None
+
+    def close(self):
+        if self.n == 1:
+            self.ff.stdin.close()
+            if self.ff.wait() != 0:
+                raise RuntimeError("ffmpeg failed")
+            return
+        self._finish_chunk()
+        for th in self.workers:
+            th.join()
+        if self.errors:
+            raise RuntimeError("; ".join(self.errors))
+        listing = os.path.join(self.dir, "chunks.txt")
+        with open(listing, "w") as fh:
+            fh.writelines(f"file '{os.path.abspath(p)}'\n" for p in self.parts)
+        cmd = [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listing]
+        if self.audio:
+            cmd += ["-ss", f"{self.start:.4f}", "-t", f"{self.dur:.4f}", "-i", self.audio, "-map", "0:v", "-map", "1:a",
+                    "-c:a", "aac", "-b:a", "320k"]
+        subprocess.run(cmd + ["-c:v", "copy", "-movflags", "+faststart", self.out], check=True)
+        shutil.rmtree(self.dir)
 
 
 def ffmpeg_exe() -> str:
@@ -523,6 +929,28 @@ def ffmpeg_exe() -> str:
         return imageio_ffmpeg.get_ffmpeg_exe()
     except ImportError:
         return "ffmpeg"
+
+
+_PLAIN = {}
+
+
+def use_compile(on: bool = True) -> None:
+    """use the hand-written Triton kernels for the notes' glass and the sparks, and torch.compile for the rest
+    (the fluid, the strikes, the keys, the light, the bloom): the first run on a machine compiles for about two
+    minutes, after which a frame takes a tenth of the time or less.  Off: the plain PyTorch code.  Both draw the
+    same picture, but for the shapes of the smoke's and sparks' swirls (the fluid is chaotic)"""
+    global NOTES_PASS, NOTES_PREP, LIGHT_PASS, COMPOSE, FAST
+    on = on and DEV.type == "cuda"
+    NOTES_PASS = torch.compile(notes_pass, dynamic=False) if on else notes_pass
+    NOTES_PREP = torch.compile(notes_prep, dynamic=False) if on else notes_prep
+    LIGHT_PASS = torch.compile(light_pass, dynamic=False) if on else light_pass
+    COMPOSE = torch.compile(compose, dynamic=False) if on else compose
+    if on:
+        inductor_config.fallback_random = True             # the same random numbers as the plain code
+    for cls, name in ((Fluid, "step"), (Sparks, "update"), (Scene, "keys"), (Scene, "strikes")):
+        plain = _PLAIN.setdefault((cls, name), getattr(cls, name))
+        setattr(cls, name, torch.compile(plain, dynamic=False) if on else plain)
+    FAST = on and triton is not None
 
 
 def main():
@@ -535,7 +963,12 @@ def main():
     ap.add_argument("--still", type=float, nargs="*")
     ap.add_argument("--crf", type=int, default=16)
     ap.add_argument("--warm", type=float, default=4.0)
+    ap.add_argument("--no-compile", action="store_true", help="run the plain PyTorch code (slower)")
+    ap.add_argument("--encoders", type=int, default=1,
+                    help="x264 processes encoding chunks side by side (8 on a machine with many cores)")
+    ap.add_argument("--chunk", type=float, default=5.0, help="seconds a chunk, with --encoders above 1")
     a = ap.parse_args()
+    use_compile(not a.no_compile)
     spec = json.loads(open(a.notes).read())
     sc = Scene(spec)
     dt = 1.0 / FPS
@@ -555,14 +988,8 @@ def main():
         return
     length = spec["length"] if a.dur is None else min(spec["length"], a.start + a.dur)
     f0, f1 = int(round(a.start * FPS)), int(math.ceil(length * FPS))
-    cmd = [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
-           "-r", str(FPS), "-i", "-"]
-    if a.audio:
-        cmd += ["-ss", f"{a.start:.4f}", "-t", f"{(f1 - f0) / FPS:.4f}", "-i", a.audio, "-c:a", "aac", "-b:a", "320k",
-                "-map", "0:v", "-map", "1:a"]
-    cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(a.crf), "-pix_fmt", "yuv420p", "-threads", "48",
-            "-movflags", "+faststart", a.out]
-    ff = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    enc = Encoder(a.out, n=a.encoders, chunk=int(round(a.chunk * FPS)), crf=a.crf, audio=a.audio, start=a.start,
+                  dur=(f1 - f0) / FPS)
     # two pinned buffers: a frame is copied off the GPU while the next one is being drawn
     bufs = [torch.empty((H, W, 3), dtype=torch.uint8, pin_memory=DEV.type == "cuda") for _ in range(2)]
     pending = None
@@ -579,7 +1006,7 @@ def main():
             if pending:
                 if pending[1]:
                     pending[1].synchronize()
-                ff.stdin.write(pending[0].numpy().tobytes())
+                enc.write(pending[0].numpy().tobytes())
             pending = (buf, ev)
             if (f - f0) % (FPS * 10) == 0:
                 el = time.time() - t0
@@ -589,9 +1016,8 @@ def main():
     if pending:
         if pending[1]:
             pending[1].synchronize()
-        ff.stdin.write(pending[0].numpy().tobytes())
-    ff.stdin.close()
-    ff.wait()
+        enc.write(pending[0].numpy().tobytes())
+    enc.close()
     print("wrote", a.out, f"in {time.time() - t0:.0f} s")
 
 
