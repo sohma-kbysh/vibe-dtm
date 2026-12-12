@@ -51,10 +51,10 @@ export PATH="$PWD/_tools.nosync/bin:$PATH" PY="$PWD/_env.nosync/venv/bin/python"
 $PY dtm/salamander.py && cd pieces/native_faith/scripts && $PY drumkit.py && $PY build.py && $PY render.py && $PY mix.py --out v6 && $PY check.py v6
 ```
 
-The piano's falling-notes video, over that mix (`renders/Native_Faith_v6_piano.mp4`):
+The falling-notes video of every part, over that mix, drawn on a CUDA machine ([docs/video.md](docs/video.md)):
 
 ```bash
-cd pieces/native_faith/scripts && $PY video.py v6
+cd pieces/native_faith/scripts && $PY video.py v6 --export   # then dtm/fallingnotes_gpu.py, as in docs/video.md
 ```
 
 The arrangements (after `build.py`, which clears `midi/jobs/`):
@@ -71,7 +71,7 @@ cd pieces/native_faith/scripts && $PY arrange.py && $PY render.py -j 2 && for s 
 | [`render.py`](scripts/render.py) | Renders each job with its engine: FluidSynth (SF2), sfizz (SFZ), DawDreamer (`dtm/plugin.py`, VST plug-ins), Kontakt (`dtm/sso.py`) or `synth.py`. Only changed jobs are rendered again |
 | [`synth.py`](scripts/synth.py) | A small subtractive synth for the saw lead |
 | [`mix.py`](scripts/mix.py) | Levels, EQ, panning, reverb, drum bus and master → `renders/Native_Faith_<tag>.wav` (24-bit) and `.mp3` (320 kbps) |
-| [`video.py`](scripts/video.py) | The piano's notes falling onto a keyboard, over a finished mix ([`dtm/fallingnotes.py`](../../dtm/fallingnotes.py)) |
+| [`video.py`](scripts/video.py) | Every part's notes, colours and layers for the falling-notes video ([`dtm/fallingnotes_gpu.py`](../../dtm/fallingnotes_gpu.py)); or the piano alone, drawn on the CPU ([`dtm/fallingnotes.py`](../../dtm/fallingnotes.py)) |
 | [`check.py`](scripts/check.py) | The measurements used while mixing: each part's level per section, the master's loudness per section and its spectrum |
 
 Needed:

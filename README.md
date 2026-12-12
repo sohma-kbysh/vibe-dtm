@@ -10,7 +10,7 @@ Each piece has its own folder under `pieces/`. The sound engines, the sample-lib
 |---|---|---|---|
 | [**Jerusalem**](pieces/jerusalem/) — C. Hubert H. Parry, the composer's own orchestration (1918) | A26 | [Full score (PDF)](pieces/jerusalem/score/Jerusalem_full_score.pdf) | [Production notes](pieces/jerusalem/docs/production_notes.md) |
 | [**Arpeggios in G**](pieces/arpeggios_in_g/) (working title) — a 42-second line of broken chords, for harp and strings | v1 | — | [README](pieces/arpeggios_in_g/README.md) |
-| [**Native Faith**](pieces/native_faith/) (ネイティブフェイス) — ZUN, *東方風神録 ~ Mountain of Faith* (2007): a mockup of the game's original, three arrangements over it, and a falling-notes video of the piano | v6 | — | [README](pieces/native_faith/README.md), [the original](pieces/native_faith/docs/original.md), [sounds](pieces/native_faith/docs/sounds.md) |
+| [**Native Faith**](pieces/native_faith/) (ネイティブフェイス) — ZUN, *東方風神録 ~ Mountain of Faith* (2007): a mockup of the game's original, three arrangements over it, and a falling-notes video | v6 | — | [README](pieces/native_faith/README.md), [the original](pieces/native_faith/docs/original.md), [sounds](pieces/native_faith/docs/sounds.md), [video](pieces/native_faith/docs/video.md) |
 | [**Route 6**](pieces/route6/) (6番道路) — Shota Kageyama, *Pokémon Black / White* (2010): an orchestral arrangement and a one-hour version | 1h | — | [README](pieces/route6/README.md), [the score's transcription](pieces/route6/scripts/score/REPORT.md), [audio analysis](pieces/route6/analysis/REPORT.md) |
 
 ## Layout
@@ -42,6 +42,7 @@ _env.nosync/ _tools.nosync/    local Python venv and tools (sfizz_render, ffmpeg
 | [`hall.py`](dtm/hall.py) | A synthetic concert-hall impulse response for each section's place on the stage (or the MAIR real hall); MAIR responses for a reverb send (Native Faith) |
 | [`onsets.py`](dtm/onsets.py) | Where each rendered part's notes are actually heard, so the parts can be aligned |
 | [`fallingnotes.py`](dtm/fallingnotes.py) | A falling-notes piano video drawn from the notes (glowing bars onto an 88-key keyboard, lit keys, sparks), in time with a mix and muxed with it |
+| [`fallingnotes_gpu.py`](dtm/fallingnotes_gpu.py) | The same on a CUDA GPU (PyTorch), for every part in its own colour: bars shaded as glass (highlights, reflections, refraction, moving caustics), glossy keys, and sparks carried by a 2-D fluid simulation so that they rise in curling threads |
 | [`mixing.py`](dtm/mixing.py) | Filters, an EQ board, re-panning a stereo stem, and a look-ahead true-peak limiter |
 
 ## Adding a piece
