@@ -263,6 +263,29 @@ class Sparks:
                 flat.index_add_(1, at, col * (wgt * inside)[None])
 
 
+class Guard:
+    """NaN and inf in the frame and in the state carried to the next one, counted on the GPU: read only with the
+    progress print and at the end, so it adds no waits.  (One NaN carried in self.prev blacks out every frame after.)"""
+
+    NAMES = ("notes", "notes' light (carried to the next frame)", "sparks, smoke and line", "the frame",
+             "fluid velocity", "fluid heat", "fluid smoke", "spark positions", "spark velocities")
+
+    def __init__(self):
+        self.frames = torch.zeros(len(self.NAMES), dtype=torch.long, device=DEV)    # frames with any, per tensor
+        self.first = torch.full((len(self.NAMES),), -1, dtype=torch.long, device=DEV)
+
+    def check(self, f, *xs):
+        bad = torch.stack([~torch.isfinite(x).all() for x in xs])
+        self.frames += bad.long()
+        self.first = torch.where(bad & (self.first < 0), f, self.first)
+
+    def report(self):
+        """None if all was finite, else what went wrong, and from when"""
+        bad = [f"{nm}: {k} frames, the first {f0} ({f0 / FPS:.2f} s)"
+               for nm, k, f0 in zip(self.NAMES, self.frames.tolist(), self.first.tolist()) if k]
+        return "non-finite values (NaN/inf) in " + "; ".join(bad) if bad else None
+
+
 # ------------------------------------------------------------------------------------------------
 class Scene:
     def __init__(self, spec):
@@ -288,6 +311,7 @@ class Scene:
                 p["win"][name] = (torch.tensor([lo, hi], device=DEV, dtype=torch.float64), size)
         self.fluid = Fluid()
         self.sparks = Sparks()
+        self.guard = Guard()
         self.statics()
 
     def statics(self):
@@ -354,13 +378,24 @@ class Scene:
             ytop = (KT - (e - t) * SPEED).float() + 1.5
             ybot = (KT - (s - t) * SPEED).float()
             ytop = torch.minimum(ytop, ybot - 10)
+            # every pixel shades a bar, those with none in their lane entry 0 (masked out below).  An entry out of
+            # sight can be far below the picture (after a part's last note the window repeats that note, whose top
+            # then sinks 480 px a second), and exp() of that overflowed into NaN.  Park such entries above the top.
+            ytop, ybot = torch.where(ok, ytop, -64.0), torch.where(ok, ybot, -32.0)
             playing = (s <= t).float()
             n = len(idx)
-            occ = torch.zeros(89, KT, dtype=torch.long, device=DEV)                 # row 88: notes not in sight
-            occ[torch.where(ok, k, 88), ytop.floor().clamp(0, KT - 1).long()] = torch.arange(1, n + 1, device=DEV)
+            # each bar's top in its key's row (row 88: notes not in sight), as n - i for entry i.  Where two tops fall
+            # on one pixel -- above the picture all are clamped to row 0, so a bar coming in at the top meets the next
+            # note on its key, still out of sight -- the first, the lower bar, wins.  (A plain assignment let either
+            # win, and the bar in sight vanished for a few frames.)
+            occ = torch.zeros(89 * KT, dtype=torch.long, device=DEV)
+            occ.scatter_reduce_(0, torch.where(ok, k, 88) * KT + ytop.floor().clamp(0, KT - 1).long(),
+                                torch.arange(n, 0, -1, device=DEV), "amax")
+            occ = occ.view(89, KT)
             pos = torch.where(occ > 0, torch.arange(KT, device=DEV)[None, :], torch.zeros_like(occ))
             last = pos.cummax(1).values
-            idmap = occ.gather(1, last) - 1                                   # (89, KT)
+            top = occ.gather(1, last)
+            idmap = torch.where(top > 0, n - top, -1)                         # (89, KT): the bar each pixel shades
             c = p["rgb"][:, None, None]
             for lane, dx, hw in self.lanes:
                 ok_lane = lane >= 0
@@ -390,7 +425,7 @@ class Scene:
                 # long soft-box lights to the left, above and to the right: thin streaks along the bevels,
                 # brightest near the top of the bar
                 nxz, nyz = torch.sqrt(nx * nx + nz * nz) + 1e-6, torch.sqrt(ny * ny + nz * nz) + 1e-6
-                fall = 0.45 + 0.55 * torch.exp(-(self.rows - yt) / 80)
+                fall = 0.45 + 0.55 * torch.exp(-(self.rows - yt).clamp(min=-16) / 80)   # > -3 inside a bar
                 spec = spec + (((nx * -0.38 + nz * 0.925) / nxz).clamp(min=0) ** 140 * 0.45
                                + ((nx * 0.30 + nz * 0.954) / nxz).clamp(min=0) ** 140 * 0.10) * fall \
                     + ((ny * -0.45 + nz * 0.893) / nyz).clamp(min=0) ** 140 * 0.45
@@ -410,9 +445,10 @@ class Scene:
                 body = body + c * (0.9 * glow)[None] + (0.25 * glow)[None]
                 col = body * (1 - fr)[None] + (refl * 1.1 + sky[None] * (0.6 * c + 0.4)) * fr[None] \
                     + spec[None] + below * (0.5 + 0.5 * c) + c * (torch.exp(-(d + 0.8).abs() / 0.9) * 0.35)[None]
-                al = a * p["alpha"] * (0.80 + 0.20 * (1 - nz))
-                rgb = rgb * (1 - al[None]) + col * al[None]
-                emit = emit * (1 - al[None]) + (col * (0.42 + 0.30 * pl[None]) + spec[None] * 0.6) * al[None]
+                al = (a * p["alpha"] * (0.80 + 0.20 * (1 - nz)))[None]
+                on = al > 0                                                 # not "* 0": that lets a NaN through
+                rgb = torch.where(on, rgb * (1 - al) + col * al, rgb)
+                emit = torch.where(on, emit * (1 - al) + (col * (0.42 + 0.30 * pl[None]) + spec[None] * 0.6) * al, emit)
         return rgb, emit
 
     def keys(self, t, f):
@@ -506,6 +542,8 @@ class Scene:
         b3 = blur(e8, 6.0)
         up = lambda b: F.interpolate(b[None], size=(H, W), mode="bilinear", align_corners=False)[0]
         img += 0.55 * up(b1) + 0.45 * up(b2) + 0.40 * up(b3)
+        self.guard.check(f, nrgb, nemit, light, img, self.fluid.v, self.fluid.heat, self.fluid.smoke,
+                         self.sparks.pos, self.sparks.vel)
         # a soft shoulder instead of clipping, then the fades
         k = 0.82
         img = torch.where(img < k, img, k + (1 - k) * torch.tanh((img - k) / (1 - k)))
@@ -552,6 +590,9 @@ def main():
                 print("wrote", out, "sparks", sc.sparks.count(t), flush=True)
                 todo.pop(0)
             f += 1
+        bad = sc.guard.report()
+        if bad:
+            sys.exit(bad)
         return
     length = spec["length"] if a.dur is None else min(spec["length"], a.start + a.dur)
     f0, f1 = int(round(a.start * FPS)), int(math.ceil(length * FPS))
@@ -585,6 +626,15 @@ def main():
                 el = time.time() - t0
                 print(f"  {f / FPS:7.2f} s  {sc.sparks.count(f / FPS):7d} sparks  "
                       f"{el / max(1, f - f0 + 1) * 1000:5.1f} ms/frame", flush=True)
+                bad = sc.guard.report()
+                if bad:                                   # stop, and leave the video unfinished
+                    ff.kill()
+                    ff.wait()
+                    try:
+                        ff.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                    sys.exit(f"stopped at {f / FPS:.2f} s, {a.out} unfinished: {bad}")
         f += 1
     if pending:
         if pending[1]:
@@ -593,6 +643,9 @@ def main():
     ff.stdin.close()
     ff.wait()
     print("wrote", a.out, f"in {time.time() - t0:.0f} s")
+    bad = sc.guard.report()
+    if bad:
+        sys.exit(f"{a.out} is wrong: {bad}")
 
 
 if __name__ == "__main__":
