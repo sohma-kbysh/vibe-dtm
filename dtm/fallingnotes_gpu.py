@@ -14,6 +14,8 @@ launched from the key, dragged into that flow, drawn with sub-frame motion blur 
 splatting, with the faint coloured smoke under them; then bloom.  The simulation runs forward in
 time, so a clip starts a few seconds early to warm it up.  Nothing waits for the GPU but the finished
 frame (fixed-size note windows and spark blocks), so it keeps its speed on a GPU shared with others.
+A guard counts NaN and inf in the frame and in the state carried to the next one, and stops the render
+if there is any (one NaN in the bars' light once blacked out every frame after it).
 
 On CUDA the glass shading and the sparks' splatting are hand-written Triton kernels and the rest is
 fused by torch.compile: about 220 kernels and 2-3 ms of GPU time a frame, against 5,800 and 70 ms for
@@ -34,6 +36,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -510,6 +513,31 @@ class Sparks:
                 flat.index_add_(1, at, col * (wgt * inside)[None])
 
 
+class Guard:
+    """NaN and inf in the frame and in the state carried to the next one, counted on the GPU: read only with the
+    progress print and at the end, so it adds no waits.  (One NaN carried in self.prev blacks out every frame after.)"""
+
+    NAMES = ("notes", "notes' light (carried to the next frame)", "sparks, smoke and line", "the frame",
+             "fluid velocity", "fluid heat", "fluid smoke", "spark positions", "spark velocities")
+
+    def __init__(self):
+        self.frames = torch.zeros(len(self.NAMES), dtype=torch.long, device=DEV)    # frames with any, per tensor
+        self.first = torch.full((len(self.NAMES),), -1.0, dtype=torch.float64, device=DEV)   # the time of the first
+
+    def check(self, tt, *xs):
+        """tt: the frame's time, a 0-d tensor (a tensor so that the compiled check is not compiled anew each frame).
+        xs: tensors, or a 0-d bool tensor saying a tensor already checked was all finite"""
+        bad = torch.stack([~(x if x.dtype == torch.bool else torch.isfinite(x).all()) for x in xs])
+        self.frames += bad.long()
+        self.first = torch.where(bad & (self.first < 0), tt, self.first)
+
+    def report(self):
+        """None if all was finite, else what went wrong, and from when"""
+        bad = [f"{nm}: {k} frames, the first {round(t0 * FPS)} ({t0:.2f} s)"
+               for nm, k, t0 in zip(self.NAMES, self.frames.tolist(), self.first.tolist()) if k]
+        return "non-finite values (NaN/inf) in " + "; ".join(bad) if bad else None
+
+
 # ------------------------------------------------------------------------------------------------
 def notes_pass(tt, parts, lanes, rows, xs, envs, envh, line):
     """(rgb, emission) of the notes area, (KT, W), at time tt (a 0-d float64 tensor).  Each bar is a slab of
@@ -538,6 +566,10 @@ def notes_pass(tt, parts, lanes, rows, xs, envs, envh, line):
         ytop = (kt - (e - tt) * SPEED).float() + 1.5
         ybot = (kt - (s - tt) * SPEED).float()
         ytop = torch.minimum(ytop, ybot - 10)
+        # an entry out of sight can be far below the picture (after a part's last note the window repeats that
+        # note, whose top then sinks 480 px a second), and exp() of that overflowed into NaN.  No pixel shades such
+        # an entry now, but park them above the top all the same.
+        ytop, ybot = torch.where(ok, ytop, -64.0), torch.where(ok, ybot, -32.0)
         playing = (s <= tt).float()
         # each bar's top in its key's row (row 88: bars not in sight), as size - i for entry i.  Where two tops fall
         # on one pixel -- above the picture all are clamped to row 0, so a bar coming in at the top meets the next
@@ -624,7 +656,8 @@ def light_pass(light, smoke, line, prev, kb, kemit):
 
 def compose(light, kb, kemit, nrgb, nemit, gain, gloss):
     """the picture: the notes and the keys, the light twice, the glossy keys mirroring what is just above them,
-    bloom at three widths, a soft shoulder instead of clipping, and the fade (gain); uint8 (H, W, 3)"""
+    bloom at three widths, a soft shoulder instead of clipping, and the fade (gain): uint8 (H, W, 3); and whether
+    it was all finite before the shoulder"""
     img = torch.cat([nrgb, kb], 1) + 2 * light
     rb = gloss.shape[0]
     yk = torch.arange(rb, device=img.device)
@@ -639,9 +672,10 @@ def compose(light, kb, kemit, nrgb, nemit, gain, gloss):
     b3 = blur(e8, 6.0)
     up = lambda b: F.interpolate(b[None], size=(H, W), mode="bilinear", align_corners=False)[0]
     img = img + (0.55 * up(b1) + 0.45 * up(b2) + 0.40 * up(b3))
+    finite = torch.isfinite(img).all()                       # for the guard: a NaN would be black in the uint8 frame
     k = 0.82
     img = torch.where(img < k, img, k + (1 - k) * torch.tanh((img - k) / (1 - k)))
-    return (img.clamp(0, 1) * gain * 255 + 0.5).to(torch.uint8).permute(1, 2, 0).contiguous()
+    return (img.clamp(0, 1) * gain * 255 + 0.5).to(torch.uint8).permute(1, 2, 0).contiguous(), finite
 
 
 def notes_prep(tt, parts, S: int):
@@ -661,6 +695,7 @@ def notes_prep(tt, parts, S: int):
         ytop = (kt - (e - tt) * SPEED).float() + 1.5
         ybot = (kt - (s - tt) * SPEED).float()
         ytop = torch.minimum(ytop, ybot - 10)
+        ytop, ybot = torch.where(ok, ytop, -64.0), torch.where(ok, ybot, -32.0)       # out of sight: parked above
         # each bar's top in its key's row (row 88: bars not in sight), as size - i for entry i.  Where two tops fall
         # on one pixel -- above the picture all are clamped to row 0, so a bar coming in at the top meets the next
         # note on its key, still out of sight -- the first, the lower bar, wins.  (A plain assignment let either win,
@@ -724,6 +759,7 @@ class Scene:
         self.palpha = torch.tensor([float(p["alpha"]) for p in self.parts], device=DEV)
         self.fluid = Fluid()
         self.sparks = Sparks()
+        self.guard = Guard()
         self.statics()
 
     def statics(self):
@@ -851,7 +887,10 @@ class Scene:
         light, envs, envh = LIGHT_PASS(light, self.fluid.smoke, line, self.prev, kb, kemit)
         nrgb, nemit = self.notes(t, f, envs, envh, line)
         self.prev = nemit
-        return COMPOSE(light, kb, kemit, nrgb, nemit, self.gain[f], self.gloss)
+        img, finite = COMPOSE(light, kb, kemit, nrgb, nemit, self.gain[f], self.gloss)
+        self.guard.check(self.T[f], nrgb, nemit, light, finite, self.fluid.v, self.fluid.heat, self.fluid.smoke,
+                         self.sparks.pos, self.sparks.vel)
+        return img
 
 
 class Encoder:
@@ -878,12 +917,13 @@ class Encoder:
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
         self.slots = threading.Semaphore(n)
-        self.workers, self.parts, self.errors = [], [], []
+        self.workers, self.parts, self.errors, self.procs = [], [], [], []
         self.q, self.filled = None, 0
 
     def _encode(self, q, path):
         try:
             ff = subprocess.Popen(self.raw + self.x264 + ["-threads", str(self.threads), path], stdin=subprocess.PIPE)
+            self.procs.append(ff)
             while (b := q.get()) is not None:
                 ff.stdin.write(b)
             ff.stdin.close()
@@ -936,6 +976,26 @@ class Encoder:
         subprocess.run(cmd + ["-c:v", "copy", "-movflags", "+faststart", self.out], check=True)
         shutil.rmtree(self.dir)
 
+    def abort(self):
+        """stop encoding and leave no video behind"""
+        procs = [self.ff] if self.n == 1 else self.procs
+        if self.n > 1:
+            self._finish_chunk()
+        for ff in procs:
+            ff.kill()
+        for ff in procs:
+            ff.wait()
+            try:
+                ff.stdin.close()
+            except (BrokenPipeError, ValueError):
+                pass
+        if self.n > 1:
+            for th in self.workers:
+                th.join()
+            shutil.rmtree(self.dir, ignore_errors=True)
+        if os.path.exists(self.out):
+            os.remove(self.out)
+
 
 def ffmpeg_exe() -> str:
     try:
@@ -961,7 +1021,7 @@ def use_compile(on: bool = True) -> None:
     COMPOSE = torch.compile(compose, dynamic=False) if on else compose
     if on:
         inductor_config.fallback_random = True             # the same random numbers as the plain code
-    for cls, name in ((Fluid, "step"), (Sparks, "update"), (Scene, "keys"), (Scene, "strikes")):
+    for cls, name in ((Fluid, "step"), (Sparks, "update"), (Scene, "keys"), (Scene, "strikes"), (Guard, "check")):
         plain = _PLAIN.setdefault((cls, name), getattr(cls, name))
         setattr(cls, name, torch.compile(plain, dynamic=False) if on else plain)
     FAST = on and triton is not None
@@ -999,6 +1059,9 @@ def main():
                 print("wrote", out, "sparks", sc.sparks.count(t), flush=True)
                 todo.pop(0)
             f += 1
+        bad = sc.guard.report()
+        if bad:
+            sys.exit(bad)
         return
     length = spec["length"] if a.dur is None else min(spec["length"], a.start + a.dur)
     f0, f1 = int(round(a.start * FPS)), int(math.ceil(length * FPS))
@@ -1026,6 +1089,10 @@ def main():
                 el = time.time() - t0
                 print(f"  {f / FPS:7.2f} s  {sc.sparks.count(f / FPS):7d} sparks  "
                       f"{el / max(1, f - f0 + 1) * 1000:5.1f} ms/frame", flush=True)
+                bad = sc.guard.report()
+                if bad:                                   # stop, and write no video
+                    enc.abort()
+                    sys.exit(f"stopped at {f / FPS:.2f} s, no {a.out} written: {bad}")
         f += 1
     if pending:
         if pending[1]:
@@ -1033,6 +1100,9 @@ def main():
         enc.write(pending[0].numpy().tobytes())
     enc.close()
     print("wrote", a.out, f"in {time.time() - t0:.0f} s")
+    bad = sc.guard.report()
+    if bad:
+        sys.exit(f"{a.out} is wrong: {bad}")
 
 
 if __name__ == "__main__":
