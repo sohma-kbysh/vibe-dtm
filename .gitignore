@@ -48,6 +48,11 @@
 /pieces/route6/n1133*
 /pieces/route6/*.zip
 /pieces/*/states/
+# Route 10 (Pokemon Black/White, the Smash Bros. arrangement): copyrighted; the
+# generated MIDI and the analysis caches and figures of the recording stay local
+/pieces/route10/midi/
+/pieces/route10/analysis/
+/pieces/route10/scripts/analysis/__pycache__/
 *.nosync/
 
 __pycache__/
