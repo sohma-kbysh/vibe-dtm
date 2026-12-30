@@ -12,7 +12,7 @@ renders/Ravel_Sonatine_<tag>_<n>_<movement>.wav / .mp3, one file each; the measu
   ends            each movement until it has died away (below END_DB), a short fade to digital
                   silence, PAUSE_S to the next one's first note
 
-    python mix.py [tag]
+    python mix.py [tag] [--dry DIR] [--side WIDTH]     DIR: mvt1..3.wav of another piano, dry
 """
 from __future__ import annotations
 
@@ -20,16 +20,17 @@ import argparse
 import json
 import re
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from scipy.signal import oaconvolve, resample_poly
+from scipy.signal import lfilter, oaconvolve, resample_poly
 
 from _paths import ROOT  # also puts dtm/ on sys.path
 
 import hall
 from mixing import butter, place, tp_limiter
-from piano import SIDE
+import piano
 
 SR = 44100
 CACHE = ROOT / "_render_cache.nosync" / "jobs"
@@ -41,8 +42,9 @@ MOVEMENTS = {"mvt1": ("1_Modere", "I. Modéré"), "mvt2": ("2_Menuet", "II. Mouv
 HPF_HZ = 22                 # 4th order; below A0 (27.5 Hz: -0.7 dB) there are only thumps, as strong as 25-60 Hz
 # No EQ: the keys are evened in piano.py, and the movements measure -16 dB at 2-4 kHz and -32..-39 dB
 # at 4-8 kHz re the whole: neither dull nor hard
-WET_TO_DRY_DB = -5.0        # the piano is miked in the case: C80 about 8 dB with the hall, clear but not dry
-HALL_RETURN_EQ = (90, 10000)
+WET_TO_DRY_DB = -1.0        # as reverberant at 1-4 kHz as a recording of the work in a hall, measured over the same bars
+HALL_RETURN_EQ = (90, 12000)
+HALL_SHELVES = ((600, -5.0), (3000, -2.0))    # less of the hall below: it is what blurs the running notes
 TARGET_LUFS = -20.0
 CEILING_DB = -1.0
 LIMIT_MAX_DB = 3.0
@@ -50,14 +52,22 @@ LEAD_S, PAUSE_S = 0.5, 2.5  # before the first note of a file; silence between t
 END_DB, FADE_S = -80.0, 1.0
 
 
-def in_hall(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def in_hall(x: np.ndarray, side: float = piano.SIDE) -> tuple[np.ndarray, np.ndarray]:
     """a rendered movement -> (dry, hall)"""
     x = np.concatenate([x, np.zeros((4 * SR, 2))])
-    y = place(butter(x, HPF_HZ, "highpass", 4), 0.0, SIDE)
+    y = place(butter(x, HPF_HZ, "highpass", 4), 0.0, side)
     ir = hall.mair_send_ir((1,))
     wet = np.stack([oaconvolve(y[:, c], ir[:, c])[:len(y)] for c in range(2)], 1)
     wet = butter(butter(wet, HALL_RETURN_EQ[0], "highpass", 2), HALL_RETURN_EQ[1], "lowpass", 2)
+    for hz, db in HALL_SHELVES:
+        wet = shelf(wet, hz, db)
     return y, wet
+
+
+def shelf(x: np.ndarray, hz: float, db: float) -> np.ndarray:
+    """db below hz, nothing well above it (first order)"""
+    g, k = 10 ** (db / 20), np.tan(np.pi * hz / SR)
+    return lfilter([1 + g * k, g * k - 1], [1 + k, k - 1], x, axis=0)
 
 
 def energy(x: np.ndarray) -> float:
@@ -88,15 +98,17 @@ def write(path, x: np.ndarray, title: str, track: int | None = None) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("tag", nargs="?", default="mix")
+    ap.add_argument("--dry", type=Path, default=CACHE)
+    ap.add_argument("--side", type=float, default=piano.SIDE)
     a = ap.parse_args()
     import pyloudnorm as pyln
     halls, info = [], {}
     for name in MOVEMENTS:
-        x, sr = sf.read(CACHE / f"{name}.wav", always_2d=True)
+        x, sr = sf.read(a.dry / f"{name}.wav", always_2d=True)
         assert sr == SR
-        halls.append(in_hall(x))
+        halls.append(in_hall(x, a.side))
     # one hall for the whole work.  Measured on the music: the response has unit energy over all
-    # frequencies, but answers the piano's range 10 dB more strongly
+    # frequencies, but answers the piano's range several dB more strongly
     send = WET_TO_DRY_DB - 10 * np.log10(sum(energy(w) for _, w in halls) / sum(energy(y) for y, _ in halls))
     parts = [y + w * 10 ** (send / 20) for y, w in halls]
     for name, (y, w) in zip(MOVEMENTS, halls):

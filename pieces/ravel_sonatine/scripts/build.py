@@ -44,6 +44,7 @@ def velocity(db):
 
 
 TOP_DB = -3.0                                    # fff melody, against velocity 127
+CATCH_S = .02                                    # a key is held this long after the pedal is down
 
 
 # ---- places -------------------------------------------------------------------------------------
@@ -271,7 +272,7 @@ def main():
             x = (q - ph[i]) / max(1e-9, (ph[i + 1] if i + 1 < len(ph) else q + 1) - ph[i])
             db = curve(dyn, q) + dswell * (math.sin(math.pi * min(1, x)) - .5)
             r = e["role"]
-            db += (0 if e["held"] else -3.5) if r == "grace" else plan.ROLE[r]
+            db += (0 if e["held"] else -3.5) if r == "grace" else plan.ROLE[r] + plan.ROLE_MORE[mvt].get(r, 0)
             loud = min(1., max(0., (curve(dyn, q) + 13.5) / 10.5))          # 0 at p, 1 at f: the texture closes up
             if r in ("fig", "inner", "chord", "bass", "dbl", "line"):
                 db += loud * (3.0 if r in ("fig", "inner") else 2.0)
@@ -333,6 +334,9 @@ def main():
         for (q, st, n), g in gr.items():
             main_on = min((e["on"] for e in groups[q] if e["staff"] == st or mvt == 3), default=T(q))
             one = GRACE_S[mvt] * (1.35 if mvt == 2 and (g[0]["bar"] >= 65) else 1)
+            before = max((e["on"] for e in ev if not e["grace"] and e["staff"] == st and e["q"] < q and "on" in e), default=-9.)
+            if mvt == 1:                                              # they leave the note before them its time
+                one = min(one, .7 * (main_on - before) / n)
             for k, e in enumerate(sorted(g, key=lambda e: (e["grace"][0], e["pitch"]))):
                 i = e["grace"][0]
                 if mvt == 2 and e["bar"] == 81:                       # the bass struck before the chord
@@ -364,6 +368,7 @@ def main():
         for e in ev:
             p = last.get(e["pitch"])
             if p is not None and p["off"] > e["on"] - .035:
+                e["off"] = max(e["off"], p["off"])        # a longer note on that key goes on in the new one
                 p["off"] = max(p["on"] + .025, e["on"] - .035)
                 if p["off"] >= e["on"]:
                     p["off"] = e["on"] - .004
@@ -438,20 +443,31 @@ def pedal(mvt, s, line, T, lead, ev):
             since = q
     ons = sorted(e["on"] for e in ev)
     cc, log, down = [], [], None
+    # with the main notes, not their graces; but the run into III's last chord is in its pedal
+    at = [min([e["on"] for e in ev if e["q"] == q and (mvt == 3 or not e["grace"])] + [T(q) + lead]) for q in changes]
+    at.append(T(line.end) + lead)
     for i, q in enumerate(changes):
-        # with the main notes, not their graces; but the run into III's last chord is in its pedal
-        t = min([e["on"] for e in ev if e["q"] == q and (mvt == 3 or not e["grace"])] + [T(q) + lead])
+        t, gap = at[i], at[i + 1] - at[i]
         nq = changes[i + 1] if i + 1 < len(changes) else line.end
-        gap = T(nq) - T(q)
         if down is not None:
             cc.append((t - .004, 0))
             log.append((down, t))
+            down = None
+        if any(a <= q < b for a, b in lifts):         # without pedal: up, and not down again
+            continue
         lift = next((a for a, b in lifts if q <= a < nq), None)
-        # long enough up for the dampers (piano.py): the low strings need more, .20 s at E1
+        if lift is not None:
+            gap = T(lift) + lead - t
+        # long enough up for the dampers: the low strings need more
         prev = changes[i - 1] if i else q
         low = min((e["pitch"] for e in ev if prev <= e["q"] < q), default=60)
-        down = t + min(float(np.interp(low, [28, 36, 48, 60], [.20, .17, .14, .11])), .45 * gap)
+        down = t + min(float(np.interp(low, *zip(*plan.PEDAL_UP_S))), plan.PEDAL_UP_MAX * gap)
         cc.append((down, 127))
+        # the fingers hold what was just struck until the pedal has it
+        for k, e in enumerate(ev):
+            if t - .03 <= e["on"] <= down and e["off"] < down + CATCH_S and "staccato" not in e["marks"] and not (e["grace"] and not e["held"]):
+                again = next((x["on"] for x in ev[k + 1:] if x["pitch"] == e["pitch"]), 1e9)
+                e["off"] = max(e["off"], min(down + CATCH_S, again - .035))
         if lift is not None:
             up = T(lift) + lead
             cc.append((up, 0))
