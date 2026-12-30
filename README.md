@@ -13,6 +13,7 @@ Each piece has its own folder under `pieces/`. The sound engines, the sample-lib
 | [**Native Faith**](pieces/native_faith/) (ネイティブフェイス) — ZUN, *東方風神録 ~ Mountain of Faith* (2007): a mockup of the game's original, three arrangements over it, and a falling-notes video | v6 | — | [README](pieces/native_faith/README.md), [the original](pieces/native_faith/docs/original.md), [sounds](pieces/native_faith/docs/sounds.md), [video](pieces/native_faith/docs/video.md) |
 | [**Route 6**](pieces/route6/) (6番道路) — Shota Kageyama, *Pokémon Black / White* (2010): an orchestral arrangement and a one-hour version | 1h | — | [README](pieces/route6/README.md), [the score's transcription](pieces/route6/scripts/score/REPORT.md), [audio analysis](pieces/route6/analysis/REPORT.md) |
 | [**Route 10**](pieces/route10/) (10番道路) — Shota Kageyama, *Pokémon Black / White* (2010): a mockup of the *Super Smash Bros.* tango arrangement, and versions of the game's original | v12 | — | [README](pieces/route10/README.md) |
+| [**Sonatine**](pieces/ravel_sonatine/), M. 40 — Maurice Ravel (1905): the three movements for piano, played from the score | v1 | — | [README](pieces/ravel_sonatine/README.md), [the notes checked against the first edition](pieces/ravel_sonatine/docs/score_check.md) |
 
 ## Layout
 

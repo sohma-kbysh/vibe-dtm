@@ -1,0 +1,14 @@
+{
+ "mvt1": {
+  "midi": "jobs/mvt1.mid",
+  "length_s": 269.526
+ },
+ "mvt2": {
+  "midi": "jobs/mvt2.mid",
+  "length_s": 184.451
+ },
+ "mvt3": {
+  "midi": "jobs/mvt3.mid",
+  "length_s": 248.679
+ }
+}

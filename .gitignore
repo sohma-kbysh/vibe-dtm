@@ -65,3 +65,6 @@ __pycache__/
 *.aiff
 *.mp4
 *.mov
+# Ravel, Sonatine: the note lists build.py writes for check.py
+/pieces/ravel_sonatine/midi/*.events.json
+/pieces/ravel_sonatine/midi/tempo_changes.json
