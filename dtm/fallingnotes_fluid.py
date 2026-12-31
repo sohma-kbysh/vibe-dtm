@@ -372,7 +372,7 @@ class Scene:
         return near * (0.20 * haze + hue * (a * (0.07 + 0.52 * lit ** 2))[None] + (0.5 * hue + 0.10) * (sheen * a * 0.14)[None])
 
 
-def main():
+def main(scene=Scene):
     ap = argparse.ArgumentParser()
     ap.add_argument("notes")
     ap.add_argument("out")
@@ -391,7 +391,7 @@ def main():
     if a.still:
         out = {}
         for T in a.still:
-            sc, f1, t0 = Scene(spec), int(round(T * FPS)), time.time()
+            sc, f1, t0 = scene(spec), int(round(T * FPS)), time.time()
             f0 = max(0, f1 - int(a.warm * FPS))
             for f in range(f0, f1 + 1):
                 sc.advance(f, dt)
@@ -401,7 +401,7 @@ def main():
             print(f"{T:g} s: {(time.time() - t0) / (f1 - f0 + 1) * 1000:.1f} ms a step; {sc.guard.report() or 'finite'}", flush=True)
         np.savez_compressed(a.out, **out)
         return
-    sc = Scene(spec)
+    sc = scene(spec)
     length = spec["length"] if a.dur is None else min(spec["length"], a.start + a.dur)
     f0, f1 = int(round(a.start * FPS)), int(math.ceil(length * FPS))
     enc = base.Encoder(a.out, n=a.encoders, chunk=int(round(a.chunk * FPS)), crf=a.crf, audio=a.audio, start=a.start,

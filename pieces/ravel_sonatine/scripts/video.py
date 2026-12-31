@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
 video.py -- the falling-notes video over a finished mix: the notes, colours, titles and sound for
-dtm/fallingnotes_fluid.py, which draws it on a CUDA machine.
+dtm/fallingnotes_bright.py, which draws it on a CUDA machine.
 
     python video.py v6_NYSteinway      -> midi/video_notes.json, renders/Ravel_Sonatine_<tag>_video.wav
 
-The upper staff is blue, the lower one amber; in both the tune is lighter than the rest.  A bar is as
-long as its key is held (the pedal is not shown).  The mix starts LEAD_S late, so that the first notes
-have room to fall, and each movement's title stands in the silence before it.
+The right hand is pale rose, the left hand crimson.  A bar is as long as its key is held (the pedal is not
+shown).  The mix starts LEAD_S late, so that the first notes have room to fall, and each movement's title
+stands in the silence before it.
 """
 from __future__ import annotations
 
@@ -27,18 +27,32 @@ FALL_S = KT / 480                # a note is in sight this long before it is pla
 LEAD_S = 4.0
 EVENTS_LEAD = 0.5                # build.py's first note; mix.py starts each movement .01 s before its own
 MIX_PRE_S = 0.01
-TUNE = ("mel", "mel2", "dbl")
-# (staff, tune): colour, layer (higher in front), alpha, sparks
+# hand: colour, layer (higher in front), alpha, sparks
 PARTS = {
-    "upper_tune": dict(staff=1, tune=True, color=(0.42, 0.84, 1.00), layer=5, alpha=0.94, sparks=0.75),
-    "lower_tune": dict(staff=2, tune=True, color=(1.00, 0.80, 0.40), layer=4, alpha=0.94, sparks=0.75),
-    "upper": dict(staff=1, tune=False, color=(0.26, 0.55, 1.00), layer=3, alpha=0.88, sparks=0.35),
-    "lower": dict(staff=2, tune=False, color=(1.00, 0.54, 0.18), layer=2, alpha=0.88, sparks=0.35),
+    "right": dict(color=(1.00, 0.70, 0.66), layer=3, alpha=0.92, sparks=0.5),
+    "left": dict(color=(0.95, 0.26, 0.36), layer=2, alpha=0.92, sparks=0.5),
+}
+# The upper staff is the right hand's and the lower one the left's, also where one beam runs over both.  The
+# exceptions, from the first edition: (movement, bar): hand, the beats (None: every note but the grace notes), the keys
+OTHER_HAND = {
+    (1, 23): [("left", (1 / 2,), (74, 76))],                    # "m.g."
+    (1, 48): [("left", (1 / 2,), (74, 76))],                    # the same bar in the repeat
+    (3, 53): [("right", (2 / 3, 5 / 6), None),                  # the MusicXML has these runs on one staff each,
+              ("left", (7 / 6, 4 / 3, 3 / 2), None)],           # the edition hands them over, as in bar 156
+    (3, 127): [("right", (0,), (68,))],                         # the tune's last note
+    (3, 172): [("left", None, (85, 90))],                       # the last chord: the left hand over the right
 }
 FONT = "/System/Library/Fonts/Supplemental/Baskerville.ttc"
 REGULAR, ITALIC = 0, 2
 TITLES = [[("Maurice Ravel", 44, REGULAR), ("Sonatine", 104, REGULAR), ("I.  Modéré", 50, ITALIC)],
           [("II.  Mouvement de menuet", 62, ITALIC)], [("III.  Animé", 62, ITALIC)]]
+
+
+def hand(m: int, e: dict) -> str:
+    for h, beats, keys in OTHER_HAND.get((m, e["bar"]), []):
+        if (not e["grace"] if beats is None else any(abs(e["beat"] - b) < 1e-3 for b in beats)) and (keys is None or e["pitch"] in keys):
+            return h
+    return "right" if e["staff"] == 1 else "left"
 
 
 def caption(lines, t0: float, t1: float) -> dict:
@@ -56,6 +70,22 @@ def caption(lines, t0: float, t1: float) -> dict:
                 mask=base64.b64encode(zlib.compress(mask.tobytes(), 9)).decode())
 
 
+def bar_starts(ev) -> list:
+    """when each bar begins: its first note, or, if it begins with a rest or a tie, reckoned from its first two beats"""
+    out = []
+    for b in sorted({e["bar"] for e in ev}):
+        at = {}
+        for e in ev:
+            if e["bar"] == b and not e["grace"]:
+                at[e["beat"]] = min(e["on"], at.get(e["beat"], 1e9))
+        beats = sorted(at)
+        if beats and beats[0] < 1e-3:
+            out.append(at[beats[0]])
+        elif len(beats) > 1:
+            out.append(at[beats[0]] - beats[0] * (at[beats[1]] - at[beats[0]]) / (beats[1] - beats[0]))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("tag")
@@ -63,13 +93,13 @@ def main():
     mix = ROOT / "renders" / f"Ravel_Sonatine_{a.tag}.wav"
     info = json.loads(mix.with_suffix(".json").read_text())
     parts = {k: [] for k in PARTS}
-    captions, before = [], None
+    captions, bars, before = [], [], None
     for m in (1, 2, 3):
         ev = json.loads((ROOT / "midi" / f"mvt{m}.events.json").read_text())
         shift = LEAD_S + info[f"mvt{m}"]["start_s"] + MIX_PRE_S - EVENTS_LEAD
         for e in ev:
-            name = next(k for k, c in PARTS.items() if c["staff"] == e["staff"] and c["tune"] == (e["role"] in TUNE))
-            parts[name].append([round(e["on"] + shift, 4), round(e["off"] + shift, 4), e["pitch"], e["vel"]])
+            parts[hand(m, e)].append([round(e["on"] + shift, 4), round(e["off"] + shift, 4), e["pitch"], e["vel"]])
+        bars += [round(t + shift, 4) for t in bar_starts(ev)]
         first = min(e["on"] for e in ev) + shift
         # from after the last key is up to when the new notes have fallen to the title
         captions.append(caption(TITLES[m - 1], 0.3 if before is None else max(before + 1.0, first - 6.5), first - 0.62 * FALL_S))
@@ -80,7 +110,8 @@ def main():
     sf.write(out, x, sr, subtype="PCM_24")
     length = len(x) / sr
     spec = dict(parts=[dict(name=k, color=c["color"], layer=c["layer"], alpha=c["alpha"], sparks=c["sparks"], notes=sorted(parts[k]))
-                       for k, c in PARTS.items()], fade=[round(length - 2.5, 3), round(length - 0.1, 3)], length=length, captions=captions)
+                       for k, c in PARTS.items()], fade=[round(length - 2.5, 3), round(length - 0.1, 3)], length=length, captions=captions,
+                bars=bars)
     (ROOT / "midi" / "video_notes.json").write_text(json.dumps(spec))
     print({k: len(v) for k, v in parts.items()}, sum(len(v) for v in parts.values()), "notes,", f"{length:.2f} s")
     print("titles", [(c["t0"], c["t1"]) for c in captions], "the last key is up at", round(before, 2))

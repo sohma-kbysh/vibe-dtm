@@ -46,6 +46,7 @@ _env.nosync/ _tools.nosync/    local Python venv and tools (sfizz_render, ffmpeg
 | [`fallingnotes.py`](dtm/fallingnotes.py) | A falling-notes piano video drawn from the notes (glowing bars onto an 88-key keyboard, lit keys, sparks), in time with a mix and muxed with it |
 | [`fallingnotes_gpu.py`](dtm/fallingnotes_gpu.py) | The same on a CUDA GPU (PyTorch), for every part in its own colour: bars shaded as glass (highlights, reflections, refraction, moving caustics), glossy keys, and sparks carried by a 2-D fluid simulation so that they rise in curling threads |
 | [`fallingnotes_fluid.py`](dtm/fallingnotes_fluid.py), [`keyboard3d.py`](dtm/keyboard3d.py) | The same with calm, frosted bars, coloured smoke from a finer fluid simulation, and a ray-traced 3-D keyboard whose keys go down |
+| [`fallingnotes_bright.py`](dtm/fallingnotes_bright.py) | That one in another look: glossy bars on black, a flash at each strike, bright keys that light up whole, octave and bar lines, all tinted from the hands' colours |
 | [`mixing.py`](dtm/mixing.py) | Filters, an EQ board, re-panning a stereo stem, and a look-ahead true-peak limiter |
 
 ## Adding a piece

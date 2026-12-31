@@ -7,7 +7,8 @@ check_video.py -- check every frame of the falling-notes video against the notes
 The video is decoded to grey in --jobs pieces side by side.  While the fade gain g is at least 0.05, a frame must have
   bars    for every bar in sight whose middle is at least 4 px tall, a middle (the renderer's geometry) whose
           mean grey is >= 60 g: smoke may pass in front, but not hide it;
-  still   keys at rest that have no played key within three keys look as they do at rest (difference <= 14 g);
+  still   keys at rest that have no played key within three keys, and no bar less than 0.9 s above them or the key
+          beside, look as they do at rest (difference <= 14 g; black keys, which mirror the lights and the smoke, 24 g);
   keys    white keys at rest >= 90 g along their fronts, and the black keys at least 55 g darker;
   played  a key that has been down for 0.1 s or more (and stays down) looks different from the same key at rest
           (mean difference over the key >= 8 g; "at rest" is the frame at 4.2 s, before the first note).
@@ -120,7 +121,9 @@ def segment(video, path, f0, n):
         down[K[(S - 0.02 <= t) & (E + 0.35 > t)]] = True                        # down, or on its way up
         held = np.zeros(88, bool)
         held[K[(S + 0.1 <= t) & (E - 0.02 > t)]] = True
-        near = np.convolve(down, np.ones(7), "same") > 0
+        soon = np.zeros(88, bool)
+        soon[K[(S > t) & (S - 0.9 <= t)]] = True
+        near = (np.convolve(down, np.ones(7), "same") > 0) | (np.convolve(soon, np.ones(3), "same") > 0)
         val = np.array([img[b].mean() for b in box]) / g
         diff = np.array([np.abs(img[b] / g - rest[b]).mean() for b in box])
         free = ~down
@@ -133,8 +136,9 @@ def segment(video, path, f0, n):
             if diff[held].min() < LIMIT["played"]:
                 fails["played"].append(f)
         if (~near).any() and g > 0.5:
-            low["still"] = max(low["still"], diff[~near].max())
-            if diff[~near].max() > LIMIT["still"]:
+            moved = (diff * np.where(black, LIMIT["still"] / 24, 1.0))[~near].max()
+            low["still"] = max(low["still"], moved)
+            if moved > LIMIT["still"]:
                 fails["still"].append(f)
     return done, fails, low, apart
 
