@@ -1,6 +1,6 @@
 # The falling-notes video (2026-12-31)
 
-Every note of the performance falls onto an 88-key keyboard, over the v6 mix: 1920 x 1080, 60 frames a second.
+Every note of the performance falls onto an 88-key keyboard, over the v7 mix: 1920 x 1080, 60 frames a second.
 
 - Two colours, one for each hand: the right hand is pale rose, the left hand crimson. Everything else on the picture takes its tint from these two: smoke, flash, played keys, the line over the keyboard. (The first version had four colours, with the tune lighter in each. The user: a piano has only a right hand and a left hand. The second had blue and amber, which did not hold together.)
 - The upper staff is the right hand's and the lower one the left's, also where one beam runs over both, as in the opening of the third movement. The few exceptions come from the first edition and are listed as `OTHER_HAND` in [`video.py`](../scripts/video.py): the chord marked *m.g.* in the first movement, the runs in bar 53 of the third, the G♯ in its bar 127, and its last chord, where the left hand reaches over the right.
@@ -37,13 +37,13 @@ The smoke is lit from the upper left, with thin haze around it. It passes behind
 ## Making it
 
 ```bash
-cd pieces/ravel_sonatine && $PY scripts/video.py v6_NYSteinway      # midi/video_notes.json and the sound, renders/..._video.wav
+cd pieces/ravel_sonatine && $PY scripts/video.py v7_NYSteinway      # midi/video_notes.json and the sound, renders/..._video.wav
 ```
 
 On the CUDA machine, with `fallingnotes_bright.py`, `fallingnotes_fluid.py`, `keyboard3d.py`, `fallingnotes_gpu.py` (the encoder and the sparks), the notes and the sound in one folder:
 
 ```bash
-python fallingnotes_bright.py video_notes.json out.mp4 --audio Ravel_Sonatine_v6_NYSteinway_video.wav
+python fallingnotes_bright.py video_notes.json out.mp4 --audio Ravel_Sonatine_v7_NYSteinway_video.wav
 ```
 
 [`check_video.py`](../scripts/check_video.py) then reads every frame back and checks it against the notes: every bar in sight is lit, the played keys move, and the others keep still. Repeated notes must be seen apart at least once on their way down.

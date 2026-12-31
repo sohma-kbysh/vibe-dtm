@@ -44,8 +44,13 @@ Bars are numbered as in the MusicXML, which writes the first movement's repeat o
 | III | 53 | 11/6 | A6 | G♯6 | last note of the sextuplet, as in the first one |
 | III | 55 | 2 | — | A3 | missing from the left-hand chord |
 | III | 60 | 0 | A1 | A0 | 8a bassa |
+| III | 72 | 0 | A6 | not struck | melody is not under the 8va line (A5 is there already) |
+| III | 72 | 1 | G6 | not struck | melody is not under the 8va line (G5 is there already) |
+| III | 72 | 2 | E6 | not struck | melody is not under the 8va line (E5 is there already) |
+| III | 73 | 0 | D♯6 | not struck | melody is not under the 8va line (D♯5 is there already) |
+| III | 73 | 1 | C♯6 | not struck | melody is not under the 8va line (C♯5 is there already) |
+| III | 73 | 2 | A5 | not struck | melody is not under the 8va line (A♯4 is there already) |
 | III | 73 | 2 | A4 | A♯4 | sharp of the chord still holds |
-| III | 73 | 2 | A5 | A♯5 | sharp of the chord still holds |
 | III | 140 | 0 | A5 | C♯6 | first note of the theme |
 | III | 143 | 4 | E♯4 | E4 | as in bars 144-145 |
 | III | 146 | 17/4 | D♭4 | F4 | as in bar 148 |

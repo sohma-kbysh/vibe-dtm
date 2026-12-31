@@ -3,7 +3,7 @@
 video.py -- the falling-notes video over a finished mix: the notes, colours, titles and sound for
 dtm/fallingnotes_bright.py, which draws it on a CUDA machine.
 
-    python video.py v6_NYSteinway      -> midi/video_notes.json, renders/Ravel_Sonatine_<tag>_video.wav
+    python video.py v7_NYSteinway      -> midi/video_notes.json, renders/Ravel_Sonatine_<tag>_video.wav
 
 The right hand is pale rose, the left hand crimson.  A bar is as long as its key is held (the pedal is not
 shown).  The mix starts LEAD_S late, so that the first notes have room to fall, and each movement's title

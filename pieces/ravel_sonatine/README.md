@@ -6,25 +6,25 @@ The composer died in 1937 and the edition is from 1905. The encodings of the not
 
 ## The notes
 
-A MusicXML encoding of the three movements, checked against the first edition (Durand, Paris 1905): 43 corrections, listed with how they were found in [docs/score_check.md](docs/score_check.md). The first movement's repeat and the menuet's (bars 1-12) are played.
+A MusicXML encoding of the three movements, checked against the first edition (Durand, Paris 1905): 48 corrections, listed with how they were found in [docs/score_check.md](docs/score_check.md). The first movement's repeat and the menuet's (bars 1-12) are played.
 
 ## The performance
 
 [`plan.py`](scripts/plan.py) holds the decisions, as data; [`build.py`](scripts/build.py) carries them out.
 
-- **Tempo.** A curve per movement in quarters per minute: the edition's *Rall.*, *a tempo*, *Animé*, *Plus lent* where it prints them, and on top a small arch for each phrase, breaths and fermatas in seconds, and a slow wandering of about 1 %. The edition has no metronome marks. The speeds follow a recording, Nobuyuki Tsujii's (AVEX, 2015), as far as its public 30-second previews show it: the note onsets were measured in I bars 23-36, II 14-30 and III 38-53, and carried over to the places where that music comes back. In II and III the played onsets stay within about 15 ms of the measured ones (standard deviation), in I within about 30 ms. All other speeds are estimates, set so that each movement comes out about as long as the recording's. No audio of the recording is used or included.
-- **Dynamics.** The printed ones, joined by curves; in the measured bars the levels follow the recording, also where the edition prints another dynamic. A sound level in dB is worked out for every note and turned into a velocity by the measured response of the Salamander piano (kept for the Steinway below).
+- **Tempo.** A curve per movement in quarters per minute: the edition's *Rall.*, *a tempo*, *Animé*, *Plus lent* where it prints them, and on top a small arch for each phrase, breaths and fermatas in seconds, and a slow wandering of about 1 %. The edition has no metronome marks. The speeds follow a recording, Nobuyuki Tsujii's (AVEX, 2015), as far as its public 30-second previews show it: the note onsets were measured in I bars 23-36, II 14-30 and III 38-53, and carried over to the places where that music comes back. In II and III the played onsets stay within about 15 ms of the measured ones (standard deviation), in I within about 30 ms. The rest of the first movement (the second theme, the development, the ending) follows a second recording, Seong-Jin Cho's (Deutsche Grammophon), in its proportions: every onset was measured while the published video played, and the half-beat lengths, brought to the pace of the first recording, were carried over. All other speeds are estimates, set so that each movement comes out about as long as the first recording's. No audio of the recordings is used or included.
+- **Dynamics.** The printed ones, joined by curves; in the bars measured from the first recording the levels follow it, also where the edition prints another dynamic; in the rest of the first movement they lean towards the second one's, near the printed ones. A sound level in dB is worked out for every note and turned into a velocity by the measured response of the Salamander piano (kept for the Steinway below).
 - **Voicing.** Each note has a role (tune, its octave, a second line, bass, inner voice, running figure) and a level under the tune, adjusted for each movement: the tune stands further out in the first, the bass is lighter in the second, the running figures are fuller in the third. The texture closes up when it gets loud.
 - **Touch.** The tune is a few ms ahead of the chord, rolled chords arrive with their top note on the beat, grace notes come before it, repeated keys are let go in time to be struck again.
 - **Pedal.** Changed with the harmony, just after the new notes sound: at every bar and new bass, and wherever the ringing notes would clash with the new ones; long pedals where the bass must go on sounding. It stays up long enough for the dampers of the low strings, and the fingers hold what was just struck until the pedal has it.
 
 ## The sound
 
-- v6: a New York Steinway D, modelled by Pianoteq 9 (Modartt; the evaluation version). The software and the scripts that drive it are not in this repository.
+- v7: a New York Steinway D, modelled by Pianoteq 9 (Modartt; the evaluation version). The software and the scripts that drive it are not in this repository.
 - The scripts here play the same MIDI on the Salamander Grand Piano V3 (a Yamaha C5) through sfizz, the piano of v1. [`piano.py`](scripts/piano.py) evens out the samples' level, brightness and place from key to key and gives the dampers a half pedal; [`render.py`](scripts/render.py) renders each movement.
 - [`mix.py`](scripts/mix.py): no EQ on the piano but a cut below the lowest key; St Paul's Hall (Huddersfield) from the MAIR library, 1 dB under the direct sound in all and with less of its low range, which would blur the running notes; one gain for the whole work so that the movements keep their proportions; and a true-peak limit. `--dry DIR` takes the movements from another piano.
 
-v6: 11:05 in all (3:57, 2:59 and 3:57 of playing), -20.0 LUFS over the whole work, loudness range 19 LU, -1 dBTP. The limiter works for about a third of a second in all, by 0.6 dB at most.
+v7: 11:03 in all (3:55, 2:59 and 3:57 of playing), -20.0 LUFS over the whole work, loudness range 20 LU, -1 dBTP. The limiter works for less than half a second in all, by 1.9 dB at most.
 
 ## Checks
 
@@ -58,5 +58,5 @@ $PY dtm/salamander.py && cd pieces/ravel_sonatine && $PY scripts/build.py && $PY
 - Music: Maurice Ravel, *Sonatine pour le piano* (Durand, 1905). Reference scan: [Sibley Music Library](https://sibleydigitalscores.lib.rochester.edu/s/sibley-digital-scores/item/435218), University of Rochester; see also [IMSLP](https://imslp.org/wiki/Sonatine,_M.40_(Ravel,_Maurice)).
 - Encodings read and compared (local only): [Tonal-Piano-Corpus](https://github.com/hectorbellmann-art/Tonal-Piano-Corpus); [KernScores](https://github.com/automata/ana-music) and [lilypond-practice](https://github.com/I0lagin/lilypond-practice) for the first movement.
 - Pianos: Pianoteq 9 by Modartt (New York Steinway D), evaluation version; Salamander Grand Piano V3 by Alexander Holm (CC BY 3.0), modified as described above.
-- Tempo and dynamics measured from the previews of: Nobuyuki Tsujii, the Sonatine on his 2015 AVEX album of Impressionist music.
+- Tempo and dynamics measured from: the previews of Nobuyuki Tsujii's Sonatine (AVEX, 2015), and Seong-Jin Cho's first movement (Deutsche Grammophon) as published on YouTube.
 - Hall impulse response: MAIR library, H. Lee and C. Millns, Applied Psychoacoustics Lab, University of Huddersfield (CC BY 4.0).
