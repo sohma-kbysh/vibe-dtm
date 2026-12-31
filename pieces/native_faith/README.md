@@ -57,6 +57,8 @@ The falling-notes video of every part, over that mix, drawn on a CUDA machine ([
 cd pieces/native_faith/scripts && $PY video.py v6 --export   # then dtm/fallingnotes_gpu.py, as in docs/video.md
 ```
 
+The second version, in 4K with a ray-traced keyboard and finer smoke, is drawn from the same notes by [`dtm/fallingnotes_glass.py`](../../dtm/fallingnotes_glass.py) ([docs/video.md](docs/video.md#the-second-version-2026-12-31)).
+
 The arrangements (after `build.py`, which clears `midi/jobs/`):
 
 ```bash

@@ -1,4 +1,6 @@
-# The falling-notes video (2026-12-13)
+# The falling-notes video (2026-12-13; second version 2026-12-31)
+
+The second version is at the [end](#the-second-version-2026-12-31): the same colours and light, with a ray-traced keyboard, smoke in threads, and 4K.
 
 Every part's notes fall onto an 88-key keyboard, over the v6 mix. The look follows the piano-tutorial videos the user pointed to:
 
@@ -130,7 +132,7 @@ python fallingnotes_gpu.py video_notes.json Native_Faith_v6_all.mp4 --audio Nati
 python fallingnotes_gpu.py video_notes.json clip.mp4 --audio Native_Faith_v6.wav --start 96 --dur 12   # a preview
 python fallingnotes_gpu.py video_notes.json still.png --still 105                                      # one frame
 # then, anywhere with ffmpeg: every frame against the notes (exit 1 on any failing second)
-cd pieces/native_faith/scripts && $PY check_video.py ../renders/Native_Faith_v6_all.mp4 ../midi/video_notes.json
+cd pieces/native_faith/scripts && $PY check_video.py ../renders/Native_Faith_v6_all.mp4 ../midi/video_notes.json --flat
 ```
 
 The first version, the piano alone with simple sparks, is drawn on the CPU by [`dtm/fallingnotes.py`](../../../dtm/fallingnotes.py) (`video.py v6`).
@@ -171,3 +173,28 @@ The first full render went black from 4:35 to the end: no bars fell, and only th
   - the white and black keys and the line are visible.
 
   Through the fade, the thresholds scale with its gain. On the first render it fails 168 of the 361 seconds: those with a lost bar, and every one from 274.87 s.
+
+## The second version (2026-12-31)
+
+The user liked the colours and the light and asked to keep them. What was missing was flow in the smoke, and a keyboard that looks real. [`dtm/fallingnotes_glass.py`](../../../dtm/fallingnotes_glass.py) draws it, from the same `midi/video_notes.json` and over the same mix. The first renderer is unchanged.
+
+**Kept.** The parts' colours and layers; the glass (the same formulas, for 2 x 2 pixels a unit); the flow and the sparks it carries; the line along the keys; the bloom and the shoulder; the soft glow over the struck keys, which is the first version's coarse smoke.
+
+**New.**
+
+- **Smoke.** The flow that carries the sparks now also carries a dye at 3840 x 1684, sampled bicubically, so that it folds into threads and veils. It is lit from the upper left and lies behind the bars. All strikes together give no more smoke than three loud ones, since this piece has some 40 notes a second.
+- **Keys.** The concert grand of [`dtm/keyboard3d.py`](../../../dtm/keyboard3d.py), first made for the Ravel Sonatine. The keys go down when they are played, mirror the bars above them, and take the colour of the part in front, as before.
+
+**Tuning, by looking at the frames.**
+
+1. The smoke folded on and on, and ended as marbled paper. Now it melts as it grows old (a blur of 0.4 units a frame) and fades with a time constant of 1.3 s.
+2. Without the first version's coarse smoke the warm glow around the strikes was gone, so it was put back as it was.
+3. The red felt behind the keys added a colour of its own. It is dark grey now, and the keys are a little darker towards the back.
+
+```bash
+# on a CUDA machine with torch, triton, numpy and imageio-ffmpeg, next to fallingnotes_gpu.py and keyboard3d.py:
+ZOOM=2 python fallingnotes_glass.py video_notes.json Native_Faith_v6_all_4K.mp4 --audio Native_Faith_v6.wav --encoders 4
+python check_video.py Native_Faith_v6_all_4K.mp4 video_notes.json --jobs 40
+```
+
+[`check_video.py`](../scripts/check_video.py) now checks pieces of the video side by side, and two things more: a played key must look different from itself at rest, and a key that is not played must not. Notes shifted by 0.25 s make it fail. For the first version, whose keys do not move, add `--flat`.
