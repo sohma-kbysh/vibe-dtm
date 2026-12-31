@@ -3,7 +3,7 @@
 fallingnotes_bright.py -- the falling notes on black, all in the colours of the hands: glossy bars, a flash where a note
 meets its key, bright keys that take the note's colour, thin lines for the octaves and the bars of the score.
 
-    python fallingnotes_bright.py notes.json OUT.mp4 [the options of fallingnotes_fluid.py]
+    python fallingnotes_bright.py notes.json OUT.mp4 [the options of fallingnotes_fluid.py]        (ZOOM=2: 3840 x 2160)
 
 Notes, air, sparks and the ray-traced keys are those of fallingnotes_fluid.py; this file paints them another way.  The
 line over the keys, the lines behind the notes and the flash take their tint from the parts' colours.  notes.json may
@@ -17,17 +17,17 @@ import torch
 import torch.nn.functional as F
 
 import fallingnotes_fluid as fluid
-from fallingnotes_fluid import CELL, CX, DEV, FPS, H, IS_BLACK, KT, LO, RADIUS, SPEED, TOP, W, WW, blur
+from fallingnotes_fluid import CELL, CX, DEV, FPS, H, IS_BLACK, KT, LO, RADIUS, SPEED, TOP, W, WW, Z, blur
 
 fluid.HALF_W = torch.where(IS_BLACK, 0.32 * WW, 0.465 * WW)                 # as wide as the keys, almost
 UP, DOWN = 170, 26                                                         # the flash reaches this far from the keys' edge
 
 
 def bursts(n=6, seed=2):
-    """white-hot flashes with uneven tongues: (n, UP + DOWN, 2 * 180)"""
+    """white-hot flashes with uneven tongues: (n, (UP + DOWN) Z, 360 Z)"""
     g = torch.Generator(device="cpu").manual_seed(seed)
-    y = (torch.arange(UP + DOWN) + 0.5 - UP)[:, None]
-    x = (torch.arange(360) + 0.5 - 180)[None]
+    y = ((torch.arange((UP + DOWN) * Z) + 0.5) / Z - UP)[:, None]
+    x = ((torch.arange(360 * Z) + 0.5) / Z - 180)[None]
     r, th = torch.sqrt(x * x + y * y), torch.atan2(-y, x)
     out = []
     for _ in range(n):
@@ -56,21 +56,21 @@ class Scene(fluid.Scene):
         self.lines = sum(torch.exp(-((x - (CX[k] - WW / 2)) / 0.85) ** 2) for k in edge)[None]
         self.bars_at = torch.tensor(spec.get("bars", []) or [-99.0], device=DEV, dtype=torch.float64)
         b = bursts()
-        i = (x[None] - CX[:, None] + 180).long()
-        on = (i >= 0) & (i < 360)
-        self.burst = b[:, :, i.clamp(0, 359)] * on                                         # (n, rows, 88, W)
+        i = ((x[None] - CX[:, None] + 180) * Z).long()
+        on = (i >= 0) & (i < 360 * Z)
+        self.burst = b[:, :, i.clamp(0, 360 * Z - 1)] * on                                         # (n, rows, 88, W)
         self.flash = torch.zeros(88, device=DEV)
         self.hue = torch.zeros(88, 3, device=DEV)
-        far = ((torch.arange(W, device=DEV) + 0.5 - W / 2) / (W / 2)) ** 2
+        far = ((x - W / 2) / (W / 2)) ** 2
         self.even = 1 / (1 - 0.36 * far)                                                   # the room's light, the same all along
         self.shadows = []
         for c, mask, _ in self.captions:
-            m = torch.zeros(1, H, W, device=DEV)
-            m[:, c["y"]:c["y"] + c["h"], c["x"]:c["x"] + c["w"]] = mask
-            self.shadows.append((1.6 * blur(m, 5.0) + 1.3 * blur(m, 22.0)).clamp(0, 1))
+            m = torch.zeros(1, H * Z, W * Z, device=DEV)
+            m[:, c["y"] * Z:(c["y"] + c["h"]) * Z, c["x"] * Z:(c["x"] + c["w"]) * Z] = mask
+            self.shadows.append((1.6 * blur(m, 5.0 * Z) + 1.3 * blur(m, 22.0 * Z)).clamp(0, 1))
 
     def masks(self):
-        """where the picture of the keys shows each white key's white, and each black key: (88, H - KT, W)"""
+        """where the picture of the keys shows each white key's white, and each black key: (88, (H - KT) Z, W Z)"""
         none, z = torch.zeros(88, 3, device=DEV), torch.zeros(3, KT, W, device=DEV)
         plain = self.board.render(none[:, 0], none, z).sum(0)
         keep = self.board.w0.clone()
@@ -79,9 +79,9 @@ class Scene(fluid.Scene):
         self.board.w0 = keep
         white = ((white - 0.25) / 0.5).clamp(0, 1)
         d = (self.x[None] - CX[:, None]).abs()
-        lane_w = ((WW / 2 - 0.4 - d) + 0.5).clamp(0, 1) * ~IS_BLACK[:, None]
-        lane_b = ((0.30 * WW - d) + 0.5).clamp(0, 1) * IS_BLACK[:, None]
-        y = torch.arange(H - KT, device=DEV)[:, None] + 0.5
+        lane_w = ((WW / 2 - 0.4 - d) * Z + 0.5).clamp(0, 1) * ~IS_BLACK[:, None]
+        lane_b = ((0.30 * WW - d) * Z + 0.5).clamp(0, 1) * IS_BLACK[:, None]
+        y = (torch.arange((H - KT) * Z, device=DEV)[:, None] + 0.5) / Z
         fall = 1 - 0.22 * (y / (H - KT)) ** 1.5
         self.on_white = lane_w[:, None, :] * (white * fall * (y > 7))[None]
         self.on_black = lane_b[:, None, :] * ((1 - white) * (y > 8) * (y < 150) * (1 - 0.45 * y / 150))[None]
@@ -109,22 +109,22 @@ class Scene(fluid.Scene):
         y, k, vel = self.y[None], self.k[i], self.vel[i]
         below, above = ybot[:, None] - y, y - ytop[:, None]
         inside = torch.where(ok[:, None], torch.minimum(below, above), torch.full_like(below, -99.0))
-        edge = torch.full((88, KT), -99.0, device=DEV).scatter_reduce(0, k[:, None].expand_as(inside), inside, "amax")
+        edge = torch.full((88, KT * Z), -99.0, device=DEV).scatter_reduce(0, k[:, None].expand_as(inside), inside, "amax")
         mine = ((inside >= edge[k] - 1e-3) & (inside > -2)).float()
-        tot = torch.zeros(88, KT, device=DEV).index_add(0, k, mine).clamp(min=1)[..., None]
+        tot = torch.zeros(88, KT * Z, device=DEV).index_add(0, k, mine).clamp(min=1)[..., None]
         sounding = ((s <= 0) & (e > 0)).float()[:, None]
         light = (0.80 + 0.20 * vel)[:, None] * (1 + sounding * (0.10 + 0.55 * torch.exp(-(KT - y) / 120)))
         down = above / (ybot - ytop).clamp(min=1)[:, None]                                  # 0 at the tail, 1 at the head
-        what = torch.stack([above, down.clamp(0, 1), light, *(self.rgb[i][:, c, None].expand(-1, KT) for c in range(3))], -1) * mine[..., None]
-        what = torch.zeros(88, KT, 6, device=DEV).index_add(0, k, what) / tot
-        out = torch.zeros(9, KT, W, device=DEV)
+        what = torch.stack([above, down.clamp(0, 1), light, *(self.rgb[i][:, c, None].expand(-1, KT * Z) for c in range(3))], -1) * mine[..., None]
+        what = torch.zeros(88, KT * Z, 6, device=DEV).index_add(0, k, what) / tot
+        out = torch.zeros(9, KT * Z, W * Z, device=DEV)
         for lane, d in self.lanes:
             half = fluid.HALF_W[lane]
             ex, ey = (half - d)[None], edge[lane].T
             cx, cy = (RADIUS - ex).clamp(min=0), (RADIUS - ey).clamp(min=0)
             dist = torch.where((ex < RADIUS) & (ey < RADIUS), RADIUS - torch.sqrt(cx * cx + cy * cy), torch.minimum(ex.expand_as(ey), ey))
-            a = (dist + 0.5).clamp(0, 1)[None]
-            across = ((self.x - CX[lane]) / half)[None, None].expand(1, KT, W)
+            a = (dist * Z + 0.5).clamp(0, 1)[None]
+            across = ((self.x - CX[lane]) / half)[None, None].expand(1, KT * Z, W * Z)
             out = out * (1 - a) + a * torch.cat([torch.ones_like(a), dist[None].clamp(min=0), across, what[lane].permute(2, 1, 0)])
         return out
 
@@ -134,18 +134,18 @@ class Scene(fluid.Scene):
         b = self.notes(tt)
         alpha, inv = b[0], 1 / b[0].clamp(min=1e-3)
         dist, across, above, down, light, col = b[1] * inv, b[2] * inv, b[3] * inv, b[4] * inv, b[5] * inv, b[6:9] * inv[None]
-        self.body = F.avg_pool2d(F.pad(alpha[None, None], (0, 0, TOP, 0)), CELL)[0, 0]
+        self.body = F.avg_pool2d(F.pad(alpha[None, None], (0, 0, TOP * Z, 0)), CELL * Z)[0, 0]
         veil = self.smoke()
         # behind the notes: black, the lines, the smoke, the notes' shadows
         d = (self.bars_at - tt).float()
         d = d[(d > -0.02) & (d < KT / SPEED + 0.05)]
-        line = 0.030 * self.lines.expand(KT, W)
+        line = 0.030 * self.lines.expand(KT * Z, W * Z)
         for v in d.tolist():
             line = line + 0.045 * torch.exp(-((Y - (KT - v * SPEED)) / 0.9) ** 2)
         img = line[None] * (0.45 + 0.55 * self.tone) + veil
         cast = F.interpolate(alpha[None, None], size=(KT // 2, W // 2), mode="area")[0]
-        cast = F.interpolate(blur(cast, 3.6)[None], size=(KT, W), mode="bilinear", align_corners=False)[0]
-        cast = torch.roll(cast, (5, 2), (1, 2))
+        cast = F.interpolate(blur(cast, 3.6)[None], size=(KT * Z, W * Z), mode="bilinear", align_corners=False)[0]
+        cast = torch.roll(cast, (5 * Z, 2 * Z), (1, 2))
         img = img * (1 - 0.62 * cast.clamp(0, 1))
         # glossy, light: white from the tail and the upper left, the hand's colour towards the head and the edge
         top = col.amax(0, keepdim=True)
@@ -157,9 +157,8 @@ class Scene(fluid.Scene):
         skin = skin * (0.93 + 0.12 * torch.exp(-((across + 0.25) / 0.5) ** 2)) + rim * (0.20 + 0.25 * pure)
         skin = skin * light * 1.30
         img = img * (1 - 0.95 * alpha) + skin * alpha
-        glints = torch.zeros(3, H, W, device=DEV)
-        self.sparks.splat(glints, sec, dt)
-        glints = 0.12 * glints[:, :KT] + 1.2 * blur(glints[:, :KT], 1.7)
+        glints = self.embers(sec, dt)[:, :KT * Z]
+        glints = 0.12 * glints + 1.2 * blur(glints, 1.7 * Z)
         img = img + 1.1 * (0.8 * glints + 0.2 * glints.amax(0, keepdim=True))
         # the line where the notes meet the keys
         gap = KT - Y
@@ -169,6 +168,7 @@ class Scene(fluid.Scene):
         img = img + self.shine[:, None] * (0.50 * torch.exp(-gap / 5.0) + 0.10 * torch.exp(-gap / 30))[None]
         # the keys: ray traced, then bright and clear
         seen = 0.10 * img + 0.55 * skin * alpha
+        seen = seen if Z == 1 else F.avg_pool2d(seen[None], Z)[0]
         kb = self.board.render(self.press, self.glow, seen)
         kb = (kb * self.even * torch.tensor([0.955, 1.0, 1.10], device=DEV)[:, None, None]).clamp(min=0)
         most = kb.amax(0, keepdim=True)
@@ -178,7 +178,7 @@ class Scene(fluid.Scene):
         white, black = torch.einsum("k,kyx->yx", 0.96 * held, self.on_white), torch.einsum("k,kc,kyx->cyx", held, pure_k, self.on_black)
         dye = torch.einsum("k,kc,kyx->cyx", 0.96 * held, 0.05 + 0.62 * pure_k, self.on_white)
         kb = kb * (1 - white + dye) + 0.42 * black
-        kb[:, :10] = kb[:, :10].mean(0, keepdim=True) * self.tone * 0.5                    # the felt, in the same tone
+        kb[:, :10 * Z] = kb[:, :10 * Z].mean(0, keepdim=True) * self.tone * 0.5                    # the felt, in the same tone
         full = torch.cat([img, kb], 1)
         # the flash
         m = int(f / 3)
@@ -187,16 +187,16 @@ class Scene(fluid.Scene):
         tint = 0.72 + 0.28 * self.hue / self.hue.amax(1, keepdim=True).clamp(min=1e-4)
         shape = self.burst[which, :, torch.arange(88, device=DEV)]                         # (88, rows, W)
         hot = torch.einsum("k,kc,kyx->cyx", amp, tint, shape) * 2.6
-        full[:, KT - UP:KT + DOWN] += hot
+        full[:, (KT - UP) * Z:(KT + DOWN) * Z] += hot
         emit = torch.cat([alpha * skin * 0.30 + 0.35 * veil + 0.6 * glints, torch.zeros_like(kb)], 1)
-        emit[:, KT - UP:KT + DOWN] += 0.5 * hot
-        e2 = F.avg_pool2d(emit[None], 2)[0]
+        emit[:, (KT - UP) * Z:(KT + DOWN) * Z] += 0.5 * hot
+        e2 = F.avg_pool2d(emit[None], 2 * Z)[0]
         b1 = blur(e2, 3.0)
         e4 = F.avg_pool2d(e2[None], 2)[0]
         b2 = blur(e4, 5.0)
         e8 = F.avg_pool2d(e4[None], 2)[0]
         b3 = blur(e8, 10.0)
-        up = lambda b: F.interpolate(b[None], size=(H, W), mode="bilinear", align_corners=False)[0]
+        up = lambda b: F.interpolate(b[None], size=(H * Z, W * Z), mode="bilinear", align_corners=False)[0]
         full = full + 0.16 * up(b1) + 0.16 * up(b2) + 0.16 * up(b3)
         ok = torch.isfinite(full).all()
         full = (full * (2.51 * full + 0.03)) / (full * (2.43 * full + 0.59) + 0.14)
@@ -206,7 +206,7 @@ class Scene(fluid.Scene):
             if g > 0:
                 g = g * g * (3 - 2 * g)
                 full = full * (1 - 0.62 * g * dark)
-                ys, xs = slice(cap["y"], cap["y"] + cap["h"]), slice(cap["x"], cap["x"] + cap["w"])
+                ys, xs = slice(cap["y"] * Z, (cap["y"] + cap["h"]) * Z), slice(cap["x"] * Z, (cap["x"] + cap["w"]) * Z)
                 full[:, ys, xs] += (rgb - full[:, ys, xs]) * mask * g
         gain = min(1.0, sec / 0.8)
         if self.fade and sec > self.fade[0]:

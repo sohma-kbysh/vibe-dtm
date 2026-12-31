@@ -546,13 +546,13 @@ def _back(X, V, noise, m_r, m_g, m_b, L_r, L_g, L_b):
 @jit
 def _pixel(xi, yi, noise, out_like, spos, wdat, bdat, jtab, lights, emap, tex, XC: tl.constexpr, MM: tl.constexpr,
            W4: tl.constexpr, H4: tl.constexpr, LEV: tl.constexpr, KL: tl.constexpr, EZ: tl.constexpr, EX: tl.constexpr,
-           SPP: tl.constexpr, WC: tl.constexpr, BC: tl.constexpr):
+           SPP: tl.constexpr, WC: tl.constexpr, BC: tl.constexpr, PX: tl.constexpr):
     R = out_like
     G = out_like
     B = out_like
     for si in range(SPP):
-        X = (xi + tl.load(spos + si * 2)) * MM
-        V = (yi + tl.load(spos + (si * 2 + 1))) * MM
+        X = (xi + tl.load(spos + si * 2)) * PX
+        V = (yi + tl.load(spos + (si * 2 + 1))) * PX
         r, g, b = _shade(X, V, si, wdat, bdat, jtab, lights, emap, tex, XC, MM, W4, H4, LEV, KL, EZ, EX, SPP, WC, BC)
         lod = 0.0 * X + 2.5
         m_r, m_g, m_b = _screen1(tex, X, 4.0 + 3.0 * V, lod, MM, W4, H4, LEV)
@@ -567,7 +567,7 @@ def _pixel(xi, yi, noise, out_like, spos, wdat, bdat, jtab, lights, emap, tex, X
 def _kernel(out, noise, spos, wdat, bdat, jtab, lights, emap, tex, W: tl.constexpr, WH: tl.constexpr,
             XC: tl.constexpr, MM: tl.constexpr, W4: tl.constexpr, H4: tl.constexpr, LEV: tl.constexpr,
             KL: tl.constexpr, EZ: tl.constexpr, EX: tl.constexpr, SPP: tl.constexpr, WC: tl.constexpr, BC: tl.constexpr,
-            BY: tl.constexpr, BX: tl.constexpr):
+            PX: tl.constexpr, BY: tl.constexpr, BX: tl.constexpr):
     xs = tl.program_id(0) * BX + tl.arange(0, BX)
     ys = tl.program_id(1) * BY + tl.arange(0, BY)
     m = (ys[:, None] < WH) & (xs[None, :] < W)
@@ -577,7 +577,7 @@ def _kernel(out, noise, spos, wdat, bdat, jtab, lights, emap, tex, W: tl.constex
     n = tl.load(noise + offs, mask=m, other=0.0)
     zero = tl.zeros((BY, BX), tl.float32)
     r, g, b = _pixel(xi.to(tl.float32), yi.to(tl.float32), n, zero, spos, wdat, bdat, jtab, lights, emap, tex, XC, MM,
-                     W4, H4, LEV, KL, EZ, EX, SPP, WC, BC)
+                     W4, H4, LEV, KL, EZ, EX, SPP, WC, BC, PX)
     tl.store(out + offs, r, mask=m)
     tl.store(out + WH * W + offs, g, mask=m)
     tl.store(out + 2 * WH * W + offs, b, mask=m)
@@ -641,11 +641,13 @@ def _blur(x, sigma):
 
 
 class Keyboard:
-    def __init__(self, dev, W=1920, H=1080, KT=842, plain=False):
-        """plain: run the shader on PyTorch tensors even if Triton is there"""
+    def __init__(self, dev, W=1920, H=1080, KT=842, plain=False, zoom=1):
+        """plain: run the shader on PyTorch tensors even if Triton is there.  zoom: pixels drawn for each of the W x H; the
+        picture above the keys is given to render() without it"""
         dev = torch.device(dev)
         self.dev, self.W, self.KT, self.WH = dev, W, KT, H - KT
-        self.MM = MM = PITCH * NW / W                            # mm a pixel
+        self.MM = MM = PITCH * NW / W                            # mm a pixel (of W)
+        self.zoom = zoom
         self.fast = triton is not None and dev.type == "cuda" and not plain
         XC = PITCH * NW / 2
         rng = np.random.RandomState(5)
@@ -699,6 +701,8 @@ class Keyboard:
         # ---- the felt's nap ----
         r = torch.tensor(rng.rand(1, 1, self.WH, W), device=dev, dtype=torch.float32)
         self.noise = F.avg_pool2d(F.pad(r, (1, 1, 0, 0), mode="replicate"), (1, 3), 1)[0, 0].contiguous()
+        if zoom > 1:
+            self.noise = F.interpolate(self.noise[None, None], scale_factor=zoom, mode="bilinear", align_corners=False)[0, 0].contiguous()
         # ---- the notes' ends, as seen in the picture just above the keys: (88, W/4) and a height profile ----
         self.W4, self.H4 = W // 4, (KT // 32) * 8
         xc = (torch.arange(self.W4, device=dev) + 0.5) * 4 * MM
@@ -711,11 +715,11 @@ class Keyboard:
         self.lane = torch.sigmoid((t(half)[:, None] - dd) / 0.8)
         up = (torch.arange(self.H4, device=dev).flip(0) + 0.5) * 4 * MM
         self.lane_up = torch.exp(-(up / 16.0) ** 2)
-        self.args = dict(XC=XC, MM=MM, W4=self.W4, H4=self.H4, LEV=LEV, KL=KL, EZ=EZ, EX=EX, SPP=S, WC=WC, BC=BC)
+        self.args = dict(XC=XC, MM=MM, W4=self.W4, H4=self.H4, LEV=LEV, KL=KL, EZ=EZ, EX=EX, SPP=S, WC=WC, BC=BC, PX=MM / zoom)
         self.transport(cb)
         self.fn = None if self.fast else _plain(_FUNCS)["_pixel"]
-        yi, xi = torch.meshgrid(torch.arange(self.WH, device=dev, dtype=torch.float32),
-                                torch.arange(W, device=dev, dtype=torch.float32), indexing="ij")
+        yi, xi = torch.meshgrid(torch.arange(self.WH * zoom, device=dev, dtype=torch.float32),
+                                torch.arange(W * zoom, device=dev, dtype=torch.float32), indexing="ij")
         self.xi, self.yi = xi, yi
 
     def transport(self, cb):
@@ -784,10 +788,11 @@ class Keyboard:
         b[1:-1, 2:5] = glow[self.bk]
         tex, emap = self.pyramid(screen.float(), glow)
         if self.fast:
-            out = torch.empty(3, self.WH, self.W, device=self.dev)
+            w_, h_ = self.W * self.zoom, self.WH * self.zoom
+            out = torch.empty(3, h_, w_, device=self.dev)
             by, bx = 8, 32
-            _kernel[(triton.cdiv(self.W, bx), triton.cdiv(self.WH, by))](
-                out, self.noise, self.spos, w, b, self.jt, self.lights, emap, tex, W=self.W, WH=self.WH,
+            _kernel[(triton.cdiv(w_, bx), triton.cdiv(h_, by))](
+                out, self.noise, self.spos, w, b, self.jt, self.lights, emap, tex, W=w_, WH=h_,
                 BY=by, BX=bx, **self.args)
             return out
         P = lambda a: _Ptr(a.reshape(-1))

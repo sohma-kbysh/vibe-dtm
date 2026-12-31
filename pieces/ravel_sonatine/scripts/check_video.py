@@ -58,7 +58,7 @@ def keyboard():
 
 def frames(video, f0, n):
     ff = subprocess.Popen([ffmpeg(), "-v", "error", "-threads", "1", "-ss", f"{max(0, f0 - 0.5) / FPS:.5f}", "-i", video,
-                           "-frames:v", str(n), "-f", "rawvideo", "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE, bufsize=W * H * 2)
+                           "-frames:v", str(n), "-vf", f"scale={W}:{H}:flags=area", "-f", "rawvideo", "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE, bufsize=W * H * 2)
     while len(buf := ff.stdout.read(W * H)) == W * H:
         yield np.frombuffer(buf, np.uint8).reshape(H, W)
     ff.wait()

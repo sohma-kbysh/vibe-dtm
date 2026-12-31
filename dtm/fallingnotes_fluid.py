@@ -14,7 +14,10 @@ the struck keys of a ray-traced keyboard (keyboard3d.py), drawn on a CUDA GPU.
     python fallingnotes_fluid.py NOTES.json OUT.mp4 [--audio WAV] [--start S] [--dur D] [--still T ...]
 
 NOTES.json is that of fallingnotes_gpu.py; also "captions": [{"t0", "t1", "fade", "color", "x", "y", "w", "h",
-"mask": base64 of the zlib-compressed w x h opacity bytes}].  Stills are written as one .npz (keys: seconds).
+"mask": base64 of the zlib-compressed w x h opacity bytes}]; with "zoom": z the mask has w z x h z.  Stills are written as one .npz (keys: seconds).
+
+ZOOM=2 in the environment draws 3840 x 2160 (for the look of fallingnotes_bright.py): all lengths stay in units of the
+1920 x 1080 picture, and each unit gets ZOOM x ZOOM pixels; the flow is computed as before, the smoke it carries is finer.
 """
 from __future__ import annotations
 
@@ -38,6 +41,7 @@ TOP = 960 - KT                                    # the air reaches this far abo
 AH = KT + TOP                                     # height of the air, px
 CELL = 2
 SH, SW = AH // CELL, W // CELL
+Z = int(os.environ.get("ZOOM", 1))                # pixels a unit
 RADIUS = 6.5                                      # of the bars' corners, px
 
 
@@ -70,9 +74,9 @@ class Air:
 
     def __init__(self):
         self.v = torch.zeros(2, SH, SW, device=DEV)
-        self.dye = torch.zeros(3, AH, W, device=DEV)
+        self.dye = torch.zeros(3, AH * Z, W * Z, device=DEV)
         self.gx, self.gy = self.grid(SH, SW)
-        self.fx, self.fy = self.grid(AH, W)
+        self.fx, self.fy = self.grid(AH * Z, W * Z)
         kx = 2 * math.pi * torch.fft.rfftfreq(SW, device=DEV)[None, :]
         ky = 2 * math.pi * torch.fft.fftfreq(2 * SH, device=DEV)[:, None]
         self.kx, self.ky = kx, ky
@@ -85,8 +89,8 @@ class Air:
         self.sponge = (y / 90).clamp(0, 1)[:, None] * 0.04 + 0.96
         self.jet = torch.exp(-((x[None] - CX[:, None]) / (0.62 * WW)) ** 2)    # (88, SW)
         self.rise = torch.exp(-((AH - y) / 46) ** 2)[:, None]
-        fx = torch.arange(W, device=DEV) + 0.5
-        fy = torch.arange(AH, device=DEV) + 0.5
+        fx = (torch.arange(W * Z, device=DEV) + 0.5) / Z
+        fy = (torch.arange(AH * Z, device=DEV) + 0.5) / Z
         self.src = torch.exp(-((fx[None] - CX[:, None]) / (0.46 * WW)) ** 2)   # (88, W)
         self.low = torch.exp(-((AH - 12 - fy) / 11) ** 2)[None, :, None]
 
@@ -123,7 +127,7 @@ class Air:
         up = (push @ self.jet)[None] * self.rise
         self.v[1] -= up * 5000 * dt
         self.v[0] += ((push * sway) @ self.jet)[None] * self.rise * 5000 * dt
-        small = F.avg_pool2d(self.dye.mean(0)[None, None], CELL)[0, 0]
+        small = F.avg_pool2d(self.dye.mean(0)[None, None], CELL * Z)[0, 0]
         self.v[1] -= 1050 * dt * small.clamp(max=1.0)
         # a slow stir
         n = wave(self.px[None].expand(SH, SW) / 1500 + 0.02 * t, (self.py[:, None].expand(SH, SW) + 60 * t) / 1500)
@@ -194,8 +198,12 @@ class Scene:
         self.rgb = torch.tensor(a[:, 4:7], device=DEV, dtype=torch.float32)
         self.captions = []
         for c in spec.get("captions", []):
-            m = np.frombuffer(zlib.decompress(base64.b64decode(c["mask"])), np.uint8).reshape(1, c["h"], c["w"])
-            self.captions.append((c, torch.tensor(m / 255, device=DEV, dtype=torch.float32),
+            z = c.get("zoom", 1)
+            m = np.frombuffer(zlib.decompress(base64.b64decode(c["mask"])), np.uint8).reshape(1, c["h"] * z, c["w"] * z)
+            m = torch.tensor(m / 255, device=DEV, dtype=torch.float32)
+            if z != Z:
+                m = F.interpolate(m[None], size=(c["h"] * Z, c["w"] * Z), mode="area" if z > Z else "bilinear")[0]
+            self.captions.append((c, m,
                                   torch.tensor(c["color"], device=DEV, dtype=torch.float32)[:, None, None]))
         self.noise, self.air = Noise(512, 1.2, 90.0), Air()
         self.flow, self.sparks = Flow(self.air), base.Sparks()
@@ -203,27 +211,27 @@ class Scene:
         self.wave = Noise(256, 1.0, 5.0, seed=9)
         try:
             from keyboard3d import Keyboard
-            self.board = Keyboard(DEV)
+            self.board = Keyboard(DEV, zoom=Z)
         except ImportError:
             self.board = FlatKeys()
         self.press = torch.zeros(88, device=DEV)
         self.glow = torch.zeros(88, 3, device=DEV)
-        x = torch.arange(W, device=DEV) + 0.5
+        x = (torch.arange(W * Z, device=DEV) + 0.5) / Z
         dist = (x[None] - CX[:, None]).abs()
         self.lanes = []
         for black in (False, True):                                  # the white and the black key nearest to each column
             lane = torch.where((IS_BLACK == black)[:, None], dist, torch.full_like(dist, 1e6)).argmin(0)
             self.lanes.append((lane, dist.gather(0, lane[None])[0]))
-        self.x, self.y = x, torch.arange(KT, device=DEV) + 0.5
-        self.X, self.Y = x[None].expand(KT, W), self.y[:, None].expand(KT, W)
+        self.x, self.y = x, (torch.arange(KT * Z, device=DEV) + 0.5) / Z
+        self.X, self.Y = x[None].expand(KT * Z, W * Z), self.y[:, None].expand(KT * Z, W * Z)
         self.body = torch.zeros(SH, SW, device=DEV)
-        self.shine = torch.zeros(3, W, device=DEV)                 # the light along the back of the keys
+        self.shine = torch.zeros(3, W * Z, device=DEV)                 # the light along the back of the keys
         self.near = torch.exp(-((x[None] - CX[:, None]) / (0.8 * WW)) ** 2)
         vign = 1 - 0.55 * ((x[None] - W / 2) / (W / 2)) ** 2 * 0.8
         self.back = torch.tensor([0.0016, 0.0024, 0.0052], device=DEV)[:, None, None] * vign[None] * \
             (0.35 + 0.95 * (self.y / KT)[None, :, None] ** 2)
         g = torch.Generator(device="cpu").manual_seed(5)
-        self.dither = ((torch.rand(H, W, generator=g) + torch.rand(H, W, generator=g) - 1) * 1.0).to(DEV)
+        self.dither = ((torch.rand(H * Z, W * Z, generator=g) + torch.rand(H * Z, W * Z, generator=g) - 1) * 1.0).to(DEV)
         self.guard = base.Guard()
         self.guard.NAMES = ("the frame", "velocity", "dye")
         self.guard.frames = torch.zeros(3, dtype=torch.long, device=DEV)
@@ -263,7 +271,7 @@ class Scene:
         self.sparks.emit(CX[k], HALF_W[k], torch.floor((rate + torch.rand(self.size, device=DEV)) * on), self.rgb[i] ** 1.7, 0.4 + 0.6 * vel, f / FPS, dt)
         self.sparks.update(self.flow, tt, dt)
         self.air.step(tt, dt, push, tint, self.body, self.wave)
-        self.shine = blur(self.shine[:, None], 3.0)[:, 0] * math.exp(-dt / 0.25) + torch.einsum("k,kc,kx->cx", hold, tint, self.near) * dt * 7
+        self.shine = blur(self.shine[:, None], 3.0 * Z)[:, 0] * math.exp(-dt / 0.25) + torch.einsum("k,kc,kx->cx", hold, tint, self.near) * dt * 7
 
     def bars(self, tt):
         """over the notes area: cover, distance inside the edge (px), distance below the tail (px), light, colour"""
@@ -354,20 +362,36 @@ class Scene:
         self.guard.check(tt, ok, self.air.v, self.air.dye)
         return (full * gain * 255 + 0.5 + self.dither[None] * (gain > 0)).clamp(0, 255).to(torch.uint8).permute(1, 2, 0).contiguous()
 
+    def embers(self, sec, dt):
+        """the light of the sparks: (3, H Z, W Z)"""
+        out, sp = torch.zeros(3, H * Z, W * Z, device=DEV), self.sparks
+        if Z == 1:
+            sp.splat(out, sec, dt)
+        elif base.FAST:                                              # as many times more steps, and the same light on an area
+            base._splat_kernel[(base.triton.cdiv(sp.cap, 256),)](
+                out, (sp.pos + 0.5) * Z - 0.5, sp.vel * Z, sp.born, sp.life, sp.bright, sp.phase, sp.col, float(np.float32(sec)),
+                float(np.float32(dt)), sp.cap, H=H * Z, W=W * Z, SUB=5 * Z, BLOCK=256)
+            out *= Z * Z
+        else:
+            small = torch.zeros(3, H, W, device=DEV)
+            sp.splat(small, sec, dt)
+            out = F.interpolate(small[None], scale_factor=Z, mode="bilinear", align_corners=False)[0]
+        return out
+
     def smoke(self):
         """the dye as lit, folded veils"""
-        d = self.air.dye[:, TOP:]
+        d = self.air.dye[:, TOP * Z:]
         rho = d.sum(0)
         a = 1 - torch.exp(-1.6 * rho)
-        soft = blur(a[None], 2.4)[0]
-        gx = (torch.roll(soft, -1, 1) - torch.roll(soft, 1, 1)) * 6
-        gy = (torch.cat([soft[1:], soft[-1:]]) - torch.cat([soft[:1], soft[:-1]])) * 6
+        soft = blur(a[None], 2.4 * Z)[0]
+        gx = (torch.roll(soft, -1, 1) - torch.roll(soft, 1, 1)) * 6 * Z
+        gy = (torch.cat([soft[1:], soft[-1:]]) - torch.cat([soft[:1], soft[:-1]])) * 6 * Z
         inv = 1 / torch.sqrt(1 + gx * gx + gy * gy)
         lit = ((0.5 * gx + 0.45 * gy + 0.74) * inv).clamp(min=0)
         sheen = ((0.27 * gx + 0.24 * gy + 0.93) * inv).clamp(0, 1) ** 24 * a
         hue = d / rho.clamp(min=1e-4)
         haze = blur(F.interpolate((hue * a)[None], size=(KT // 4, W // 4), mode="area")[0], 5.0)     # thin smoke around the thick
-        haze = F.interpolate(haze[None], size=(KT, W), mode="bicubic", align_corners=False)[0].clamp(min=0)
+        haze = F.interpolate(haze[None], size=(KT * Z, W * Z), mode="bicubic", align_corners=False)[0].clamp(min=0)
         near = (0.42 + 0.58 * torch.exp(-(KT - self.Y) / 260))[None]                     # brightest where it rises
         return near * (0.20 * haze + hue * (a * (0.07 + 0.52 * lit ** 2))[None] + (0.5 * hue + 0.10) * (sheen * a * 0.14)[None])
 
@@ -385,6 +409,8 @@ def main(scene=Scene):
     ap.add_argument("--encoders", type=int, default=1)
     ap.add_argument("--chunk", type=float, default=5.0)
     a = ap.parse_args()
+    if Z != 1 and scene is Scene:
+        sys.exit("ZOOM is for fallingnotes_bright.py")
     torch.set_grad_enabled(False)
     spec = json.load(open(a.notes))
     dt = 1 / FPS
@@ -404,9 +430,11 @@ def main(scene=Scene):
     sc = scene(spec)
     length = spec["length"] if a.dur is None else min(spec["length"], a.start + a.dur)
     f0, f1 = int(round(a.start * FPS)), int(math.ceil(length * FPS))
+    base.W, base.H = W * Z, H * Z                                    # the size the encoder is told
     enc = base.Encoder(a.out, n=a.encoders, chunk=int(round(a.chunk * FPS)), crf=a.crf, audio=a.audio, start=a.start,
                        dur=(f1 - f0) / FPS, threads=max(4, (os.cpu_count() or 8) - 4))
-    bufs = [torch.empty((H, W, 3), dtype=torch.uint8, pin_memory=DEV.type == "cuda") for _ in range(2)]
+    base.W, base.H = W, H
+    bufs = [torch.empty((H * Z, W * Z, 3), dtype=torch.uint8, pin_memory=DEV.type == "cuda") for _ in range(2)]
     pending, t0 = None, time.time()
     for f in range(max(0, f0 - int(a.warm * FPS)), f1):
         sc.advance(f, dt)

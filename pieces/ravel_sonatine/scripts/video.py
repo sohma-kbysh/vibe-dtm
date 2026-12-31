@@ -3,7 +3,8 @@
 video.py -- the falling-notes video over a finished mix: the notes, colours, titles and sound for
 dtm/fallingnotes_bright.py, which draws it on a CUDA machine.
 
-    python video.py v7_NYSteinway      -> midi/video_notes.json, renders/Ravel_Sonatine_<tag>_video.wav
+    python video.py v7_NYSteinway [--mvt N]    -> midi/video_notes.json, renders/Ravel_Sonatine_<tag>_video.wav
+                                               (one movement: midi/video_notes_N.json, ..._<tag>_<N_movement>_video.wav)
 
 The right hand is pale rose, the left hand crimson.  A bar is as long as its key is held (the pedal is not
 shown).  The mix starts LEAD_S late, so that the first notes have room to fall, and each movement's title
@@ -24,6 +25,7 @@ from _paths import ROOT
 
 W, H, KT = 1920, 1080, 842       # the renderer's picture, and its keyboard's top edge
 FALL_S = KT / 480                # a note is in sight this long before it is played
+ZOOM = 2                         # the titles are drawn this much larger, for a video of 3840 x 2160
 LEAD_S = 4.0
 EVENTS_LEAD = 0.5                # build.py's first note; mix.py starts each movement .01 s before its own
 MIX_PRE_S = 0.01
@@ -57,16 +59,17 @@ def hand(m: int, e: dict) -> str:
 
 def caption(lines, t0: float, t1: float) -> dict:
     """centred lines of (text, size, face) as an opacity mask"""
-    im = Image.new("L", (W, KT), 0)
+    im = Image.new("L", (W * ZOOM, KT * ZOOM), 0)
     d = ImageDraw.Draw(im)
-    fonts = [ImageFont.truetype(FONT, size, index=face) for _, size, face in lines]
+    fonts = [ImageFont.truetype(FONT, size * ZOOM, index=face) for _, size, face in lines]
     y = 330 - sum(size for _, size, _ in lines) * 0.75
     for (text, size, _), font in zip(lines, fonts):
-        d.text((W / 2, y + size * 0.75), text, fill=255, font=font, anchor="mm")
+        d.text((W * ZOOM / 2, (y + size * 0.75) * ZOOM), text, fill=255, font=font, anchor="mm")
         y += size * 1.5
     x0, y0, x1, y1 = im.getbbox()
-    mask = np.asarray(im.crop((x0, y0, x1, y1)))
-    return dict(t0=round(t0, 3), t1=round(t1, 3), fade=0.6, color=(0.96, 0.95, 0.92), x=x0, y=y0, w=x1 - x0, h=y1 - y0,
+    x0, y0, x1, y1 = x0 // ZOOM, y0 // ZOOM, -(-x1 // ZOOM), -(-y1 // ZOOM)
+    mask = np.asarray(im.crop((x0 * ZOOM, y0 * ZOOM, x1 * ZOOM, y1 * ZOOM)))
+    return dict(t0=round(t0, 3), t1=round(t1, 3), fade=0.6, color=(0.96, 0.95, 0.92), x=x0, y=y0, w=x1 - x0, h=y1 - y0, zoom=ZOOM,
                 mask=base64.b64encode(zlib.compress(mask.tobytes(), 9)).decode())
 
 
@@ -89,12 +92,16 @@ def bar_starts(ev) -> list:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("tag")
+    ap.add_argument("--mvt", type=int, choices=(1, 2, 3))
     a = ap.parse_args()
     mix = ROOT / "renders" / f"Ravel_Sonatine_{a.tag}.wav"
     info = json.loads(mix.with_suffix(".json").read_text())
+    if a.mvt:
+        mix = next(mix.parent.glob(f"{mix.stem}_{a.mvt}_*[a-z].wav"))
+        info[f"mvt{a.mvt}"]["start_s"] = info["mvt1"]["start_s"]      # each file starts as the whole does
     parts = {k: [] for k in PARTS}
     captions, bars, before = [], [], None
-    for m in (1, 2, 3):
+    for m in (a.mvt,) if a.mvt else (1, 2, 3):
         ev = json.loads((ROOT / "midi" / f"mvt{m}.events.json").read_text())
         shift = LEAD_S + info[f"mvt{m}"]["start_s"] + MIX_PRE_S - EVENTS_LEAD
         for e in ev:
@@ -106,16 +113,17 @@ def main():
         before = max(e["off"] for e in ev) + shift
     x, sr = sf.read(mix, always_2d=True, dtype="int32")
     x = np.concatenate([np.zeros((int(LEAD_S * sr), x.shape[1]), x.dtype), x])
-    out = ROOT / "renders" / f"Ravel_Sonatine_{a.tag}_video.wav"
+    out = mix.with_name(mix.stem + "_video.wav")
     sf.write(out, x, sr, subtype="PCM_24")
     length = len(x) / sr
     spec = dict(parts=[dict(name=k, color=c["color"], layer=c["layer"], alpha=c["alpha"], sparks=c["sparks"], notes=sorted(parts[k]))
                        for k, c in PARTS.items()], fade=[round(length - 2.5, 3), round(length - 0.1, 3)], length=length, captions=captions,
                 bars=bars)
-    (ROOT / "midi" / "video_notes.json").write_text(json.dumps(spec))
+    notes = ROOT / "midi" / (f"video_notes_{a.mvt}.json" if a.mvt else "video_notes.json")
+    notes.write_text(json.dumps(spec))
     print({k: len(v) for k, v in parts.items()}, sum(len(v) for v in parts.values()), "notes,", f"{length:.2f} s")
     print("titles", [(c["t0"], c["t1"]) for c in captions], "the last key is up at", round(before, 2))
-    print("wrote midi/video_notes.json and", out.name)
+    print(f"wrote midi/{notes.name} and", out.name)
 
 
 if __name__ == "__main__":
