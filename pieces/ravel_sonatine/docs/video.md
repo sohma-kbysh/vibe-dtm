@@ -1,6 +1,6 @@
 # The falling-notes video (2026-12-31)
 
-Every note of the performance falls onto an 88-key keyboard, over the v7 mix, 60 frames a second: the first movement in 3840 x 2160, and the older v6 of the whole work in 1920 x 1080.
+Every note of the performance falls onto an 88-key keyboard, over the v8 mix: 3840 x 2160, 60 frames a second, the three movements in one film.
 
 - Two colours, one for each hand: the right hand is pale rose, the left hand crimson. Everything else on the picture takes its tint from these two: smoke, flash, played keys, the line over the keyboard. (The first version had four colours, with the tune lighter in each. The user: a piano has only a right hand and a left hand. The second had blue and amber, which did not hold together.)
 - The upper staff is the right hand's and the lower one the left's, also where one beam runs over both, as in the opening of the third movement. The few exceptions come from the first edition and are listed as `OTHER_HAND` in [`video.py`](../scripts/video.py): the chord marked *m.g.* in the first movement, the runs in bar 53 of the third, the G♯ in its bar 127, and its last chord, where the left hand reaches over the right.
@@ -39,7 +39,7 @@ The smoke is lit from the upper left, with thin haze around it. It passes behind
 ## Making it
 
 ```bash
-cd pieces/ravel_sonatine && $PY scripts/video.py v7_NYSteinway      # midi/video_notes.json and the sound, renders/..._video.wav
+cd pieces/ravel_sonatine && $PY scripts/video.py v8_NYSteinway      # midi/video_notes.json and the sound, renders/..._video.wav
 ```
 
 `--mvt 1` takes one movement alone (`midi/video_notes_1.json`).
@@ -47,7 +47,7 @@ cd pieces/ravel_sonatine && $PY scripts/video.py v7_NYSteinway      # midi/video
 On the CUDA machine, with `fallingnotes_bright.py`, `fallingnotes_fluid.py`, `keyboard3d.py`, `fallingnotes_gpu.py` (the encoder and the sparks), the notes and the sound in one folder:
 
 ```bash
-python fallingnotes_bright.py video_notes.json out.mp4 --audio Ravel_Sonatine_v7_NYSteinway_video.wav
+python fallingnotes_bright.py video_notes.json out.mp4 --audio Ravel_Sonatine_v8_NYSteinway_video.wav
 ```
 
 For 3840 x 2160 put `ZOOM=2` before it, and `--encoders 4` after it: about 76 ms a frame on an A800, with 12 GB of its memory.

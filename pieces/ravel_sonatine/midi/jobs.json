@@ -5,10 +5,10 @@
  },
  "mvt2": {
   "midi": "jobs/mvt2.mid",
-  "length_s": 179.201
+  "length_s": 179.076
  },
  "mvt3": {
   "midi": "jobs/mvt3.mid",
-  "length_s": 237.238
+  "length_s": 236.687
  }
 }
