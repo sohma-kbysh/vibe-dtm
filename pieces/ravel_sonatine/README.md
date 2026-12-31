@@ -51,6 +51,7 @@ $PY dtm/salamander.py && cd pieces/ravel_sonatine && $PY scripts/build.py && $PY
 | [`piano.py`](scripts/piano.py), [`render.py`](scripts/render.py) | The piano and its rendering |
 | [`mix.py`](scripts/mix.py) | Hall and master → `renders/` (WAV 24-bit, MP3 320 kbps) |
 | [`check.py`](scripts/check.py) | The checks |
+| [`video.py`](scripts/video.py), [`check_video.py`](scripts/check_video.py) | The notes, titles and sound for the falling-notes video ([docs/video.md](docs/video.md)), and the check of its frames |
 
 ## Credits
 

@@ -13,7 +13,7 @@ Each piece has its own folder under `pieces/`. The sound engines, the sample-lib
 | [**Native Faith**](pieces/native_faith/) (ネイティブフェイス) — ZUN, *東方風神録 ~ Mountain of Faith* (2007): a mockup of the game's original, three arrangements over it, and a falling-notes video | v6 | — | [README](pieces/native_faith/README.md), [the original](pieces/native_faith/docs/original.md), [sounds](pieces/native_faith/docs/sounds.md), [video](pieces/native_faith/docs/video.md) |
 | [**Route 6**](pieces/route6/) (6番道路) — Shota Kageyama, *Pokémon Black / White* (2010): an orchestral arrangement and a one-hour version | 1h | — | [README](pieces/route6/README.md), [the score's transcription](pieces/route6/scripts/score/REPORT.md), [audio analysis](pieces/route6/analysis/REPORT.md) |
 | [**Route 10**](pieces/route10/) (10番道路) — Shota Kageyama, *Pokémon Black / White* (2010): a mockup of the *Super Smash Bros.* tango arrangement, and versions of the game's original | v12 | — | [README](pieces/route10/README.md) |
-| [**Sonatine**](pieces/ravel_sonatine/), M. 40 — Maurice Ravel (1905): the three movements for piano, played from the score | v6 | — | [README](pieces/ravel_sonatine/README.md), [the notes checked against the first edition](pieces/ravel_sonatine/docs/score_check.md) |
+| [**Sonatine**](pieces/ravel_sonatine/), M. 40 — Maurice Ravel (1905): the three movements for piano, played from the score, and a falling-notes video | v6 | — | [README](pieces/ravel_sonatine/README.md), [the notes checked against the first edition](pieces/ravel_sonatine/docs/score_check.md), [video](pieces/ravel_sonatine/docs/video.md) |
 
 ## Layout
 
@@ -45,6 +45,7 @@ _env.nosync/ _tools.nosync/    local Python venv and tools (sfizz_render, ffmpeg
 | [`onsets.py`](dtm/onsets.py) | Where each rendered part's notes are actually heard, so the parts can be aligned |
 | [`fallingnotes.py`](dtm/fallingnotes.py) | A falling-notes piano video drawn from the notes (glowing bars onto an 88-key keyboard, lit keys, sparks), in time with a mix and muxed with it |
 | [`fallingnotes_gpu.py`](dtm/fallingnotes_gpu.py) | The same on a CUDA GPU (PyTorch), for every part in its own colour: bars shaded as glass (highlights, reflections, refraction, moving caustics), glossy keys, and sparks carried by a 2-D fluid simulation so that they rise in curling threads |
+| [`fallingnotes_fluid.py`](dtm/fallingnotes_fluid.py), [`keyboard3d.py`](dtm/keyboard3d.py) | The same with calm, frosted bars, coloured smoke from a finer fluid simulation, and a ray-traced 3-D keyboard whose keys go down |
 | [`mixing.py`](dtm/mixing.py) | Filters, an EQ board, re-panning a stereo stem, and a look-ahead true-peak limiter |
 
 ## Adding a piece
