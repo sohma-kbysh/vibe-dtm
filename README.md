@@ -14,7 +14,6 @@ Each piece has its own folder under `pieces/`. The sound engines, the sample-lib
 | [**Route 6**](pieces/route6/) (6番道路) — Shota Kageyama, *Pokémon Black / White* (2010): an orchestral arrangement and a one-hour version | 1h | — | [README](pieces/route6/README.md), [the score's transcription](pieces/route6/scripts/score/REPORT.md), [audio analysis](pieces/route6/analysis/REPORT.md) |
 | [**Route 10**](pieces/route10/) (10番道路) — Shota Kageyama, *Pokémon Black / White* (2010): a mockup of the *Super Smash Bros.* tango arrangement, and versions of the game's original | v12 | — | [README](pieces/route10/README.md) |
 | [**Sonatine**](pieces/ravel_sonatine/), M. 40 — Maurice Ravel (1905): the three movements for piano, played from the score, and a falling-notes video | v8 | — | [README](pieces/ravel_sonatine/README.md), [the notes checked against the first edition](pieces/ravel_sonatine/docs/score_check.md), [video](pieces/ravel_sonatine/docs/video.md) |
-| [**Deux Arabesques**](pieces/debussy_arabesques/) — Claude Debussy (1891): both pieces for piano, played from the score | v1 | — | [README](pieces/debussy_arabesques/README.md), the notes checked against print: [no. 1](pieces/debussy_arabesques/docs/score_check_1.md), [no. 2](pieces/debussy_arabesques/docs/score_check_2.md) |
 
 ## Layout
 
